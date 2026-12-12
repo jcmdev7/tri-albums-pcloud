@@ -1,0 +1,39 @@
+# Configuration du robot — adaptée à ton pCloud
+pcloud:
+  host: "https://eapi.pcloud.com"   # Europe
+
+# Dossier(s) contenant les photos à trier
+source_folders:
+  - "/00 Photos Voyage"
+
+# Albums finaux + dossier de travail (tout reste sous _Tri_Polarsteps_Bot)
+albums_root: "/_Tri_Polarsteps_Bot/Albums"
+work_dir: "/_Tri_Polarsteps_Bot/_bot"
+
+# Données Polarsteps (déjà en place)
+polarsteps:
+  pcloud_dir: "/_Tri_Polarsteps_Bot/polarsteps"
+  gps_match_hours: 12
+
+filters:
+  min_sharpness: 35.0
+  min_brightness: 25
+  max_brightness: 235
+  max_clipped_ratio: 0.35
+  min_megapixels: 0.7
+  drop_screenshots: true
+  drop_documents: true
+  dedup_exact: true
+  detect_bursts: true
+  burst_window_seconds: 4
+  burst_hash_distance: 12
+  use_clip: false
+
+albums:
+  top_per_country: 0          # 0 = garder toutes les belles photos
+  rename_chronologically: true
+  copy: true
+
+runtime:
+  max_runtime_minutes: 300
+  flush_every_files: 40
