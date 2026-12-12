@@ -5,7 +5,7 @@ name: robot-albums-photos
 # dans votre pCloud (dossier de travail _bot).
 on:
   schedule:
-    # 4 exécutions par jour (heure UTC). Chaque exécution travaille jusqu'à ~5 h 40.
+    # 4 exécutions par jour (heure UTC). Chaque exécution travaille jusqu'à ~5 h.
     - cron: "0 0,6,12,18 * * *"
   workflow_dispatch: {}   # permet aussi un lancement manuel depuis l'onglet Actions
 
@@ -33,15 +33,37 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Lancer le robot
+      # Le robot travaille en arrière-plan pendant qu'un petit guetteur publie
+      # dashboard/data.json sur GitHub toutes les 10 minutes : le site de suivi
+      # (Hugging Face) se met donc à jour en direct.
+      - name: Lancer le robot (publication du suivi en continu)
         env:
           PCLOUD_TOKEN: ${{ secrets.PCLOUD_TOKEN }}
           PCLOUD_HOST: ${{ vars.PCLOUD_HOST }}
           CONFIG_PATH: config.yaml
           OUT_DIR: dashboard
-        run: python -m src.main run
+        run: |
+          git config user.name "robot-albums"
+          git config user.email "robot-albums@users.noreply.github.com"
+          publier() {
+            git add -f dashboard/data.json dashboard/report.json 2>/dev/null || true
+            if git diff --staged --quiet; then
+              return 0
+            fi
+            git commit -m "maj progression albums [skip ci]" >/dev/null 2>&1 || true
+            git pull --rebase --autostash >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true
+            git push >/dev/null 2>&1 || true
+          }
+          python -m src.main run &
+          BOT=$!
+          while kill -0 "$BOT" 2>/dev/null; do
+            sleep 600
+            publier
+          done
+          wait "$BOT" || true
+          publier
 
-      - name: Publier la progression (dashboard)
+      - name: Publication finale du suivi
         if: always()
         run: |
           git config user.name "robot-albums"
@@ -51,5 +73,6 @@ jobs:
             echo "Aucun changement à publier."
           else
             git commit -m "maj progression albums [skip ci]"
-            git push
+            git pull --rebase --autostash || true
+            git push || true
           fi
