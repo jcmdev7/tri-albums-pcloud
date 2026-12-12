@@ -161,20 +161,37 @@ class PCloud:
         raise RuntimeError("téléchargement impossible")
 
     # ------------------------------------------------------------------ écriture
+    def folder_id(self, path: str) -> int:
+        """Renvoie l'ID (folderid) d'un dossier pCloud. 0 = racine.
+
+        L'API createfolder/copyfile n'accepte PAS un chemin texte : il faut
+        impérativement l'ID numérique du dossier parent (folderid/tofolderid).
+        """
+        if path in ("", "/"):
+            return 0
+        data = self.call("stat", path=path)
+        return int(data["metadata"]["folderid"])
+
     def create_folder(self, path: str) -> None:
         if self.exists(path):
             return
         parent, _, name = path.rstrip("/").rpartition("/")
-        if not parent:
-            parent = "/"
+        parent = parent or "/"
         try:
-            self.call("createfolder", path=parent or "/", name=name)
+            parent_id = self.folder_id(parent)
+        except PCloudError:
+            # le parent n'existe pas encore : on le crée d'abord (récursif)
+            if parent != "/":
+                self.create_folder(parent)
+            parent_id = self.folder_id(parent)
+        try:
+            self.call("createfolder", folderid=parent_id, name=name)
         except PCloudError as exc:
             if exc.code != 2004:  # 2004 = existe déjà
                 raise
 
     def copy_file(self, fileid: int, to_folder: str) -> dict:
-        return self.call("copyfile", fileid=fileid, topath=to_folder)
+        return self.call("copyfile", fileid=fileid, tofolderid=self.folder_id(to_folder))
 
     def rename_file(self, fileid: int, new_name: str) -> dict:
         return self.call("renamefile", fileid=fileid, toname=new_name)
