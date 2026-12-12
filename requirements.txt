@@ -1,0 +1,6 @@
+requests>=2.31
+PyYAML>=6.0
+Pillow>=10.2
+pillow-heif>=0.15
+numpy>=1.26
+reverse-geocoder>=1.5.1

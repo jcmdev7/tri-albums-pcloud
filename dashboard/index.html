@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot albums photos — progression</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --fg:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#4ade80; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 24px 16px 60px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .card { background: var(--card); border-radius: 12px; padding: 16px; margin-top: 16px; }
+  .bar { height: 12px; background:#0b1220; border-radius: 999px; overflow: hidden; margin-top: 10px; }
+  .bar > i { display:block; height:100%; width:0; background: linear-gradient(90deg,#0ea5e9,#4ade80); transition: width .6s; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit,minmax(120px,1fr)); gap: 12px; margin-top: 12px; }
+  .kpi { background:#0b1220; border-radius: 10px; padding: 12px; }
+  .kpi b { display:block; font-size: 22px; }
+  .kpi span { color: var(--muted); font-size: 12px; }
+  table { width:100%; border-collapse: collapse; margin-top: 8px; }
+  th, td { text-align:left; padding: 8px 6px; border-bottom: 1px solid #0b1220; font-size: 14px; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .chip { display:inline-block; background:#0b1220; color:var(--muted); border-radius: 999px;
+          padding: 3px 10px; font-size: 12px; margin: 3px 4px 0 0; }
+  .done { color: var(--ok); }
+  .err { color:#f87171; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Robot de tri des photos — progression</h1>
+  <div class="muted" id="updated">Chargement…</div>
+
+  <div class="card">
+    <div id="phase" class="muted">Phase : —</div>
+    <div class="bar"><i id="progress"></i></div>
+    <div class="grid">
+      <div class="kpi"><b id="k-images">–</b><span>photos trouvées</span></div>
+      <div class="kpi"><b id="k-analysed">–</b><span>analysées</span></div>
+      <div class="kpi"><b id="k-kept">–</b><span>retenues</span></div>
+      <div class="kpi"><b id="k-copied">–</b><span>copiées en album</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="muted">Motifs d'écartement</div>
+    <div id="reasons"></div>
+  </div>
+
+  <div class="card">
+    <div class="muted">Photos retenues par pays</div>
+    <table>
+      <thead><tr><th>Pays</th><th class="num">Photos</th><th>Étapes</th></tr></thead>
+      <tbody id="countries"></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+// Sur un Static Space Hugging Face, remplacez cette valeur par l'URL brute
+// de votre dépôt, ex. :
+//   https://raw.githubusercontent.com/<utilisateur>/<depot>/main/dashboard/data.json
+const DATA_URL = "./data.json";
+
+const LABELS = {
+  flou: "Floues", exposition: "Mal exposées", brule: "Brûlées",
+  capture_ecran: "Captures d'écran", document: "Documents/tickets",
+  resolution_trop_faible: "Trop petites", doublon_exact: "Doublons exacts",
+  rafale: "Rafales", hors_top_n: "Hors top N", illisible: "Illisibles",
+  raw_non_supporte: "Formats RAW", fichier_trop_gros: "Fichiers trop gros",
+};
+const PHASES = { scan: "Analyse des photos", select: "Tri et sélection",
+                 copy: "Création des albums", done: "Terminé" };
+
+function txt(id, value) { document.getElementById(id).textContent = value; }
+
+async function refresh() {
+  try {
+    const res = await fetch(DATA_URL + "?t=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    render(data);
+  } catch (err) {
+    txt("updated", "Aucune donnée disponible pour le moment.");
+    document.getElementById("updated").classList.add("err");
+  }
+}
+
+function render(data) {
+  const t = data.totals || {};
+  txt("updated", "Dernière mise à jour : " + (data.updated || "—"));
+  txt("phase", "Phase : " + (PHASES[data.phase] || data.phase || "—"));
+  txt("k-images", t.images ?? 0);
+  txt("k-analysed", t.analysed ?? 0);
+  txt("k-kept", t.kept ?? 0);
+  txt("k-copied", t.copied ?? 0);
+  document.getElementById("progress").style.width = Math.round((data.progress || 0) * 100) + "%";
+
+  const reasons = Object.entries(data.reasons || {})
+    .filter(([k, v]) => LABELS[k] && typeof v === "number" && v > 0)
+    .sort((a, b) => b[1] - a[1]);
+  document.getElementById("reasons").innerHTML = reasons.length
+    ? reasons.map(([k, v]) => `<span class="chip">${LABELS[k] || k} : ${v}</span>`).join("")
+    : '<span class="muted">—</span>';
+
+  const rows = (data.countries || []).map(c => {
+    const steps = Object.entries(c.steps || {}).sort((a, b) => b[1] - a[1]).slice(0, 8)
+      .map(([name, n]) => `${name} (${n})`).join(", ");
+    return `<tr><td>${c.name}</td><td class="num">${c.kept}</td><td class="muted">${steps || "—"}</td></tr>`;
+  });
+  document.getElementById("countries").innerHTML =
+    rows.join("") || '<tr><td colspan="3" class="muted">Aucun album pour l\'instant.</td></tr>';
+}
+
+refresh();
+setInterval(refresh, 5 * 60 * 1000);
+</script>
+</body>
+</html>
