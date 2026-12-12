@@ -174,6 +174,16 @@ def _fr_index() -> dict[str, str]:
     return _FR_INDEX
 
 
+def normalize_country(value: str | None) -> str | None:
+    """Convertit un code ISO (« ES », « pt ») en nom français si possible."""
+    if not value:
+        return None
+    text = value.strip()
+    if len(text) == 2 and text.lower() in ISO2_FR:
+        return ISO2_FR[text.lower()]
+    return text
+
+
 def country_from_text(text: str) -> str | None:
     """Repère un nom de pays français dans un texte (ex. « Tokyo, Japon »)."""
     if not text:
@@ -301,7 +311,7 @@ class Timeline:
                 end = start
             coords = find_latlon(raw)
             name = find_text(raw) or "Etape"
-            country = find_country_text(raw) or country_from_text(_all_text(raw))
+            country = normalize_country(find_country_text(raw)) or country_from_text(_all_text(raw))
             self.steps.append(
                 Step(
                     start=start,
