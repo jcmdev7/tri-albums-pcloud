@@ -1,23 +1,23 @@
 {
-  "updated": "2026-12-13T10:41:49+00:00",
+  "updated": "2026-12-13T10:51:26+00:00",
   "phase": "scan",
   "progress": 1.0,
   "totals": {
-    "images": 18941,
-    "analysed": 18941,
+    "images": 19341,
+    "analysed": 19341,
     "kept": 0,
     "copied": 0
   },
   "reasons": {
-    "total_images": 18941,
-    "brule": 616,
+    "total_images": 19341,
+    "brule": 625,
     "flou": 161,
-    "document": 46,
-    "exposition": 466,
+    "document": 48,
+    "exposition": 473,
     "illisible": 23,
-    "capture_ecran": 73,
+    "capture_ecran": 77,
     "raw_non_supporte": 1,
-    "resolution_trop_faible": 4
+    "resolution_trop_faible": 5
   },
   "countries": []
 }
