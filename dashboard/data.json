@@ -1,15 +1,15 @@
 {
-  "updated": "2026-12-13T09:41:38+00:00",
+  "updated": "2026-12-13T09:51:33+00:00",
   "phase": "scan",
   "progress": 1.0,
   "totals": {
-    "images": 16501,
-    "analysed": 16501,
+    "images": 16941,
+    "analysed": 16941,
     "kept": 0,
     "copied": 0
   },
   "reasons": {
-    "total_images": 16501,
+    "total_images": 16941,
     "brule": 585,
     "flou": 158,
     "document": 46,
