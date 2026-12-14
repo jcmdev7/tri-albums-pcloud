@@ -1,21 +1,21 @@
 {
-  "updated": "2026-12-14T05:03:04+00:00",
+  "updated": "2026-12-14T05:12:47+00:00",
   "phase": "scan",
   "progress": 1.0,
   "totals": {
-    "images": 28462,
-    "analysed": 28462,
+    "images": 29142,
+    "analysed": 29142,
     "kept": 0,
     "copied": 0
   },
   "reasons": {
-    "total_images": 28462,
-    "brule": 754,
-    "flou": 169,
+    "total_images": 29142,
+    "brule": 761,
+    "flou": 178,
     "document": 49,
-    "exposition": 552,
+    "exposition": 555,
     "illisible": 32,
-    "capture_ecran": 116,
+    "capture_ecran": 120,
     "raw_non_supporte": 1,
     "resolution_trop_faible": 8,
     "fichier_trop_gros": 8
