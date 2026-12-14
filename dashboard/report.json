@@ -1,13 +1,13 @@
 {
   "summary": {
-    "updated": "2026-12-14T10:02:07+00:00",
+    "updated": "2026-12-14T10:12:05+00:00",
     "phase": "copy",
     "progress": 1.0,
     "totals": {
       "images": 38564,
       "analysed": 38564,
       "kept": 29868,
-      "copied": 12080
+      "copied": 13360
     },
     "reasons": {
       "total_images": 38564,
