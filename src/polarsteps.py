@@ -178,7 +178,8 @@ def normalize_country(value: str | None) -> str | None:
     """Convertit un code ISO (« ES », « pt ») en nom français si possible."""
     if not value:
         return None
-    text = value.strip()
+    import unicodedata
+    text = unicodedata.normalize("NFC", value.strip())
     if len(text) == 2 and text.lower() in ISO2_FR:
         return ISO2_FR[text.lower()]
     return text
