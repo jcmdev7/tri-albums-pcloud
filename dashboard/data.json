@@ -1,12 +1,12 @@
 {
-  "updated": "2026-12-14T12:15:07+00:00",
+  "updated": "2026-12-15T00:43:39+00:00",
   "phase": "done",
   "progress": 1.0,
   "totals": {
     "images": 38564,
     "analysed": 38564,
     "kept": 29868,
-    "copied": 28507
+    "copied": 29868
   },
   "reasons": {
     "total_images": 38564,
@@ -135,8 +135,7 @@
         "Cai Rang": 33,
         "Hội An": 10,
         "Đà Nẵng": 1,
-        "Hanoi": 2,
-        "Hà Nội": 3,
+        "Hanoi": 5,
         "Ba Thuoc": 1,
         "Hoa Lư District": 26,
         "Hạ Long City": 1,
