@@ -1,39 +1,60 @@
-# Configuration du robot — adaptée à ton pCloud
-pcloud:
-  host: "https://eapi.pcloud.com"   # Europe
+# ---------------------------------------------------------------------------
+# Configuration du robot de tri/classement de photos pCloud.
+# ---------------------------------------------------------------------------
 
-# Dossier(s) contenant les photos à trier
+pcloud:
+  # Europe = https://eapi.pcloud.com   |   États-Unis = https://api.pcloud.com
+  host: "https://eapi.pcloud.com"
+
+# Dossiers pCloud contenant les photos à trier (chemins absolus dans votre cloud).
 source_folders:
   - "/00 Photos Voyage"
 
-# Albums finaux + dossier de travail (tout reste sous _Tri_Polarsteps_Bot)
+# Racine où seront créés les albums (les originaux ne sont JAMAIS modifiés).
 albums_root: "/_Tri_Polarsteps_Bot/Albums"
+
+# Dossier de travail du robot (état, rapports, données Polarsteps).
 work_dir: "/_Tri_Polarsteps_Bot/_bot"
 
-# Données Polarsteps (déjà en place)
+# Données Polarsteps : dossier pCloud contenant les fichiers trip.json / locations.json.
 polarsteps:
-  pcloud_dir: "/_Tri_Polarsteps_Bot/polarsteps"
+  pcloud_dir: "/_Tri_Polarsteps_Bot/polarsteps_main"
+  # Tolérance (heures) pour rattacher une photo à un point GPS Polarsteps.
   gps_match_hours: 12
 
 filters:
+  # Netteté : variance du Laplacien. Plus le seuil est bas, plus on garde.
   min_sharpness: 25.0
+  # Exposition : luminosité moyenne 0-255 acceptée.
   min_brightness: 25
   max_brightness: 235
+  # Part maximale de pixels "brûlés" (très clairs) ou "bouchés" (très sombres).
   max_clipped_ratio: 0.35
+  # Résolution minimale (mégapixels) : élimine les miniatures WhatsApp/thumbnails.
   min_megapixels: 0.7
+  # Exclusion heuristique des captures d'écran et documents/tickets.
   drop_screenshots: true
   drop_documents: true
+  # Doublons exacts (hash pCloud) : toujours actifs.
   dedup_exact: true
+  # Rafales / quasi-doublons visuels : ne conserver que la meilleure de la série.
   detect_bursts: true
   burst_window_seconds: 4
   burst_hash_distance: 12
+  # Score esthétique CLIP (nécessite requirements-optional.txt + use_clip: true).
   use_clip: false
 
 albums:
-  top_per_country: 0          # 0 = garder toutes les belles photos
+  # 0 = garder toutes les photos retenues. Sinon, ne garder que les N meilleures
+  # par pays (à régler quand vous le déciderez).
+  top_per_country: 80
+  # Renomme les copies en "AAAA-MM-JJ_0001.jpg" (numérotation chronologique).
   rename_chronologically: true
+  # true = copie réelle dans l'album. false = simulation (aucun fichier créé).
   copy: true
 
 runtime:
+  # Budget de temps par exécution (GitHub Actions coupe à 6 h).
   max_runtime_minutes: 300
+  # Sauvegarde de l'état sur pCloud tous les N fichiers analysés.
   flush_every_files: 40
