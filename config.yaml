@@ -47,7 +47,7 @@ filters:
 albums:
   # 0 = garder toutes les photos retenues. Sinon, ne garder que les N meilleures
   # par pays (à régler quand vous le déciderez).
-  top_per_country: 80
+  top_per_country: 0
   # Renomme les copies en "AAAA-MM-JJ_0001.jpg" (numérotation chronologique).
   rename_chronologically: true
   # true = copie réelle dans l'album. false = simulation (aucun fichier créé).
