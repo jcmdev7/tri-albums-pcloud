@@ -1,21 +1,21 @@
 {
   "summary": {
-    "updated": "2026-12-15T10:36:03+00:00",
+    "updated": "2026-12-15T10:45:45+00:00",
     "phase": "scan",
     "progress": 1.0,
     "totals": {
-      "images": 2560,
-      "analysed": 2560,
+      "images": 3360,
+      "analysed": 3360,
       "kept": 0,
       "copied": 0
     },
     "reasons": {
-      "total_images": 2560,
-      "illisible": 29,
-      "brule": 174,
-      "flou": 80,
-      "document": 28,
-      "exposition": 110
+      "total_images": 3360,
+      "illisible": 42,
+      "brule": 271,
+      "flou": 106,
+      "document": 32,
+      "exposition": 196
     },
     "countries": []
   },
