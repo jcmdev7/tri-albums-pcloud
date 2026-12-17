@@ -1,23 +1,23 @@
 {
   "summary": {
-    "updated": "2026-12-17T15:08:59+00:00",
+    "updated": "2026-12-17T15:19:02+00:00",
     "phase": "scan",
     "progress": 1.0,
     "totals": {
-      "images": 12640,
-      "analysed": 12640,
+      "images": 13000,
+      "analysed": 13000,
       "kept": 0,
       "copied_verified": 0,
       "copied_missing": 0
     },
     "reasons": {
-      "total_images": 12640,
+      "total_images": 13000,
       "illisible": 148,
-      "brule": 520,
-      "flou": 144,
-      "document": 43,
+      "brule": 521,
+      "flou": 146,
+      "document": 45,
       "exposition": 383,
-      "capture_ecran": 51,
+      "capture_ecran": 52,
       "raw_non_supporte": 1
     },
     "city_stats": {
