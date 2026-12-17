@@ -17,6 +17,7 @@ import yaml
 
 from .pcloud_api import PCloud, PCloudError
 from .pipeline import AlbumBot
+from .pipeline_v2 import AlbumBotV2
 
 log = logging.getLogger("main")
 
@@ -54,7 +55,7 @@ def command_check(cfg: dict) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Robot de tri/classement de photos pCloud")
-    parser.add_argument("command", nargs="?", default="run", choices=["run", "check"])
+    parser.add_argument("command", nargs="?", default="run", choices=["run", "run_v2", "check"])
     parser.add_argument("--config", default=os.environ.get("CONFIG_PATH", "config.yaml"))
     parser.add_argument("--out-dir", default=os.environ.get("OUT_DIR", "dashboard"))
     parser.add_argument("--verbose", action="store_true")
@@ -70,6 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "check":
             return command_check(cfg)
+        if args.command == "run_v2":
+            bot = AlbumBotV2(cfg, build_client(cfg), Path(args.out_dir))
+            bot.run()
+            return 0
         bot = AlbumBot(cfg, build_client(cfg), Path(args.out_dir))
         bot.run()
         return 0

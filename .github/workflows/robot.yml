@@ -54,7 +54,7 @@ jobs:
             git pull --rebase --autostash >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true
             git push >/dev/null 2>&1 || true
           }
-          python -m src.main run &
+          python -m src.main run_v2 &
           BOT=$!
           while kill -0 "$BOT" 2>/dev/null; do
             sleep 600

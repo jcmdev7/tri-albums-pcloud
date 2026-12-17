@@ -66,21 +66,44 @@ class ImageFacts:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "w": self.width,
-            "h": self.height,
-            "mp": round(self.megapixels, 2),
-            "sharp": round(self.sharpness, 1),
-            "bright": round(self.brightness, 1),
-            "clipped": round(self.clipped_ratio, 3),
-            "color": round(self.colorfulness, 1),
-            "white": round(self.white_ratio, 3),
+            "width": self.width,
+            "height": self.height,
+            "megapixels": round(self.megapixels, 2),
+            "sharpness": round(self.sharpness, 1),
+            "brightness": round(self.brightness, 1),
+            "clipped_ratio": round(self.clipped_ratio, 3),
+            "colorfulness": round(self.colorfulness, 1),
+            "white_ratio": round(self.white_ratio, 3),
             "dhash": self.dhash,
             "taken_at": self.taken_at.isoformat() if self.taken_at else None,
             "gps": list(self.gps) if self.gps else None,
             "camera": self.camera,
+            "has_camera_exif": self.has_camera_exif,
             "quality": round(self.quality, 3),
             "reasons": self.reasons,
         }
+
+    @staticmethod
+    def from_dict(d: dict) -> "ImageFacts":
+        taken_at = datetime.fromisoformat(d["taken_at"]) if d.get("taken_at") else None
+        gps = tuple(d["gps"]) if d.get("gps") else None
+        return ImageFacts(
+            width=d["width"],
+            height=d["height"],
+            megapixels=d["megapixels"],
+            sharpness=d["sharpness"],
+            brightness=d["brightness"],
+            clipped_ratio=d["clipped_ratio"],
+            colorfulness=d["colorfulness"],
+            white_ratio=d["white_ratio"],
+            dhash=d["dhash"],
+            taken_at=taken_at,
+            gps=gps,
+            camera=d.get("camera", ""),
+            has_camera_exif=d.get("has_camera_exif", False),
+            quality=d.get("quality", 0.0),
+            reasons=d.get("reasons", []),
+        )
 
 
 # --------------------------------------------------------------------- EXIF

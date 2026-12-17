@@ -1,0 +1,4 @@
+Natural Earth — Admin 0 Countries, échelle 1:110m.
+Source : https://github.com/nvkelso/natural-earth-vector
+Licence : domaine public (CC0).
+Ce fichier est embarqué pour un géocodage hors ligne, sans service externe.

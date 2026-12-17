@@ -110,9 +110,10 @@ def find_latlon(obj: Any) -> tuple[float, float] | None:
             except (TypeError, ValueError):
                 pass
         for value in obj.values():
-            result = find_latlon(value)
-            if result:
-                return result
+            if isinstance(value, (dict, list)):
+                result = find_latlon(value)
+                if result:
+                    return result
     elif isinstance(obj, list):
         for value in obj:
             result = find_latlon(value)
@@ -151,9 +152,20 @@ def find_country_text(obj: Any) -> str | None:
 
 
 def country_from_coords(lat: float, lon: float) -> str | None:
-    """Pays (nom français) à partir de coordonnées, via base hors-ligne."""
+    """Pays (nom français) à partir de coordonnées, via base hors-ligne.
+
+    Attention à l'antiméridien (180°) : la base de géocodage inverse tranche
+    l'océan Pacifique en deux moitiés et classe à tort tout ce qui est juste
+    à l'ouest de 180° comme « Wallis-et-Futuna », alors qu'il s'agit de la
+    partie est des Fidji (Taveuni est à ~179.95°E, donc -179.89° en notation
+    négative = 180.11°E, donc Fidji). On répercute donc ce cas en forcant les
+    longitudes au-delà de -179.5 vers leur équivalent positif.
+    """
     if _rg is None:
         return None
+    if -180.0 <= lon < -179.5:
+        # entre -179.5° et 180° : c'est l'est du plan méridien, pas l'ouest
+        lon = lon + 360.0
     try:
         hit = _rg.search((lat, lon), mode=1, verbose=False)[0]
     except Exception:  # pragma: no cover
@@ -350,7 +362,16 @@ class Timeline:
         nearest = min(self.steps, key=lambda s: abs((s.start - dt).total_seconds()))
         return nearest, "step_nearest"
 
-    def resolve(self, dt: datetime, tolerance_hours: float = 12.0) -> Resolution:
+    def resolve(self, dt: datetime, tolerance_hours: float = 12.0,
+                max_step_gap_days: int = 30) -> Resolution:
+        """Rattache une photo à une étape Polarsteps.
+
+        `max_step_gap_days` borne l'écart temporel acceptable : au-delà, on ne
+        force plus le rattachement à l'étape la plus proche (sources
+        « step_nearest » / « step_coords »). Sans cette borne, une photo hors
+        voyage (par exemple un autre voyage de 2017) se retrouve rattachée à
+        l'étape la plus proche du carnet et reçoit un pays arbitraire.
+        """
         ts = dt.timestamp()
         point = self._nearest_trace_point(ts, tolerance_hours)
         step, mode = self._step_for(dt)
@@ -360,17 +381,25 @@ class Timeline:
         if point:
             lat, lon, source = point[1], point[2], "gps_trace"
         elif step and step.lat is not None:
-            lat, lon, source = step.lat, step.lon, "step_coords"
+            gap_days = abs((step.start - dt).total_seconds()) / 86400.0
+            if gap_days <= max_step_gap_days:
+                lat, lon, source = step.lat, step.lon, "step_coords"
+            else:
+                # étape trop lointaine : on garde le nom de l'étape pour
+                # information, mais on n'attribue AUCUN pays sur cette base.
+                mode = "step_too_far"
+                log.info("Étape %s écartée (%.0f j) pour la photo datée %s",
+                         step.name, gap_days, dt)
 
         country = None
         if lat is not None and lon is not None:
             country = country_from_coords(lat, lon)
-        if not country and step and step.country:
+        if not country and step and step.country and mode != "step_too_far":
             country = step.country
-        if not country and step:
+        if not country and step and mode != "step_too_far":
             country = country_from_text(step.name)
         if not country:
-            country = "Inconnu"
+            country = "Indeterminé"
 
         step_name = sanitize_folder(step.name) if step else "Non_classe"
         return Resolution(country=country, step=step_name, lat=lat, lon=lon,

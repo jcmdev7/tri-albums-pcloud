@@ -1,0 +1,23 @@
+GeoNames Attribution
+====================
+
+Base de données : cities500.zip
+Source : https://download.geonames.org/export/dump/cities500.zip
+Date de téléchargement : 2026-12-16
+Licence : Creative Commons Attribution 4.0 International (CC BY 4.0)
+URL de la licence : https://creativecommons.org/licenses/by/4.0/
+
+Description :
+Ce fichier contient la liste des localités (villes, villages) avec population > 500 habitants
+pour les pays du voyage : AU, FJ, FR, ID, JP, KH, KR, LA, MY, NZ, SG, TH, VN, WF.
+
+Fichier généré : cities_voyage.json
+Contenu : 36 172 localités filtrées par pays.
+
+Modification apportée :
+- Filtrage par codes pays ISO-2
+- Conservation des champs : name, name_fr, country_code, lat, lon, population, timezone
+- Format JSON simplifié pour intégration dans le pipeline V2
+
+Conformément à la licence CC BY 4.0, cette attribution doit être conservée
+et visible dans toute redistribution ou utilisation publique de la base.
