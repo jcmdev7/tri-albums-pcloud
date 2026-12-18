@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Iterator
 
@@ -137,6 +139,93 @@ class PCloud:
             return True
         except PCloudError:
             return False
+
+    # ------------------------------------------------------------ résolution de dossiers
+    @staticmethod
+    def normalize_name(name: str) -> str:
+        """Forme canonique d'un nom de dossier pour comparer deux chemins.
+
+        pCloud normalise certains noms unicode (« Hà Nội » devient « Hanoi »).
+        On compare donc en NFC, sans accents, sans ponctuation, en minuscules.
+        """
+        decomposed = unicodedata.normalize("NFC", name)
+        stripped = "".join(
+            ch for ch in unicodedata.normalize("NFD", decomposed)
+            if not unicodedata.combining(ch)
+        )
+        return re.sub(r"[^0-9a-z]+", "", stripped.casefold())
+
+    def find_folder(self, path: str) -> tuple[str, int] | None:
+        """Cherche un dossier en suivant la normalisation pCloud, sans rien créer.
+
+        pCloud normalise certains noms unicode (« Hà Nội » devient « Hanoi »).
+        On compare donc en NFC, sans accents, sans ponctuation, en minuscules.
+        Renvoie (chemin réel, folderid) ou None si le dossier n'existe pas.
+        """
+        parts = [p for p in path.strip("/").split("/") if p]
+        current_path = "/"
+        current_id = 0
+        for part in parts:
+            candidate = f"{current_path.rstrip('/')}/{part}"
+            try:
+                data = self.call("listfolder", path=candidate)
+                meta = data.get("metadata", {})
+                current_path = meta.get("path", candidate)
+                current_id = int(meta.get("folderid", current_id))
+                continue
+            except PCloudError:
+                pass
+            # le segment direct n'existe pas : on cherche un équivalent normalisé
+            try:
+                parent = self.call("listfolder", path=current_path)
+            except PCloudError:
+                return None
+            wanted = self.normalize_name(part)
+            found = None
+            fallback = None
+            for item in parent.get("metadata", {}).get("contents", []):
+                if not item.get("isfolder"):
+                    continue
+                if self.normalize_name(item.get("name", "")) != wanted:
+                    continue
+                if item.get("name", "") == part:
+                    # correspondance EXACTE : on la privilégie toujours
+                    found = item
+                    break
+                if fallback is None:
+                    fallback = item
+            if found is None:
+                found = fallback
+            if found is None:
+                return None
+            current_path = found.get("path", candidate)
+            current_id = int(found.get("folderid", current_id))
+        return current_path, current_id
+
+    def ensure_folder(self, path: str) -> tuple[str, int]:
+        """Comme find_folder, mais crée le dossier (et ses parents) si besoin."""
+        existing = self.find_folder(path)
+        if existing is not None:
+            return existing
+        parent, _, name = path.rstrip("/").rpartition("/")
+        parent = parent or "/"
+        parent_path, parent_id = self.ensure_folder(parent)
+        try:
+            self.call("createfolder", folderid=parent_id, name=name)
+        except PCloudError as exc:
+            if exc.code != 2004:  # 2004 = existe déjà
+                raise
+        found = self.find_folder(path)
+        if found is None:
+            raise PCloudError(2005, f"dossier introuvable après création : {path}")
+        return found
+
+    def folder_hashes(self, folder_path: str) -> dict[int, set[str]]:
+        """Index {hash de contenu -> {noms de fichiers}} pour un dossier (récursif)."""
+        index: dict[int, set[str]] = {}
+        for entry in self.walk_files(folder_path):
+            index.setdefault(entry.hash, set()).add(entry.name)
+        return index
 
     # ------------------------------------------------------------------ téléchargement
     def getfilelink(self, fileid: int) -> str:

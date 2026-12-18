@@ -151,7 +151,11 @@ class AlbumBot:
             country = country_from_coords(*facts.gps) or "Inconnu"
             return {"country": country, "step": "Photos_avec_GPS", "taken_at": taken.isoformat(),
                     "source": "exif_gps", "gps": list(facts.gps)}
-        res = self.timeline.resolve(taken, float(self.cfg["polarsteps"]["gps_match_hours"]))
+        res = self.timeline.resolve(
+            taken,
+            float(self.cfg["polarsteps"]["gps_match_hours"]),
+            int(self.cfg["polarsteps"].get("max_step_gap_days", 30)),
+        )
         return {"country": res.country, "step": res.step, "taken_at": taken.isoformat(),
                 "source": res.source, "gps": [res.lat, res.lon] if res.lat is not None else None}
 
@@ -313,6 +317,48 @@ class AlbumBot:
         return abs((b - a).total_seconds())
 
     # --------------------------------------------------------------- phase 3 : albums
+    def _album_index(self) -> dict[str, dict[int, set[str]]]:
+        """Index {chemin du dossier -> {hash de contenu -> {noms de fichiers}}}.
+
+        On indexe par dossier ETALON : une photo présente dans un mauvais pays
+        ne doit pas être considérée comme correctement classée.
+        """
+        index: dict[str, dict[int, set[str]]] = {}
+        for entry in self.pc.walk_files(self.albums_root):
+            parent = entry.path.rsplit("/", 1)[0] if "/" in entry.path else "/"
+            index.setdefault(parent, {}).setdefault(entry.hash, set()).add(entry.name)
+        return index
+
+    @staticmethod
+    def _target_name(rec: dict, index: int, used: set[str]) -> str:
+        """Nom chronologique unique (anti-collision) pour une copie d'album."""
+        stamp = (rec.get("taken_at") or "")[:10] or "0000-00-00"
+        suffix = Path(rec.get("name", "photo.jpg")).suffix.lower()
+        candidate = f"{stamp}_{index:04d}{suffix}"
+        counter = 1
+        while candidate in used:
+            candidate = f"{stamp}_{index:04d}_{counter}{suffix}"
+            counter += 1
+        used.add(candidate)
+        return candidate
+
+    def _copy_one(self, key: str, rec: dict, folder_id: int,
+                  index: int, used: set[str]) -> bool:
+        """Copie une photo dans un album. Renvoie True si la copie est réussie."""
+        target = self._target_name(rec, index, used)
+        try:
+            result = self.pc.call("copyfile", fileid=int(key), tofolderid=folder_id)
+        except PCloudError as exc:
+            log.warning("Copie impossible %s : %s", rec.get("path"), exc)
+            return False
+        new_id = result.get("metadata", {}).get("fileid")
+        if new_id and self.cfg["albums"].get("rename_chronologically", True):
+            try:
+                self.pc.rename_file(int(new_id), target)
+            except PCloudError as exc:
+                log.warning("Renommage impossible (%s) pour %s", exc, target)
+        return True
+
     def copy_phase(self) -> bool:
         kept: dict = self.state["kept"]
         copied: dict = self.state["copied"]
@@ -321,18 +367,35 @@ class AlbumBot:
         for key, rec in kept.items():
             grouped.setdefault((rec["country"], rec["step"]), []).append((key, rec))
 
+        index_by_key: dict[str, int] = {}
+        for group in grouped.values():
+            group.sort(key=lambda kv: kv[1].get("taken_at") or "")
+            for position, (key, _rec) in enumerate(group, start=1):
+                index_by_key[key] = position
+
+        # Index unique du contenu réellement présent dans les albums (construit UNE fois :
+        # reconstruire l'index à chaque photo coûterait 29 868 parcours pCloud).
+        present = self._album_index()
+
+        # dossier de destination déjà résolu -> (chemin réel, folderid)
+        folder_cache: dict[str, tuple[str, int]] = {}
+        used_names: dict[str, set[str]] = {}
+
         for (country, step), group in sorted(grouped.items()):
             group.sort(key=lambda kv: kv[1].get("taken_at") or "")
             folder = f"{self.albums_root}/{sanitize_folder(country)}/{sanitize_folder(step)}"
             if self.cfg["albums"].get("copy", True):
                 try:
-                    self.pc.create_folder(folder)
+                    real_path, folder_id = self.pc.ensure_folder(folder)
                 except PCloudError as exc:
                     log.warning("Création du dossier %s impossible : %s", folder, exc)
                     continue
+                folder_cache[folder] = (real_path, folder_id)
+                used_names[folder] = {f.name for f in self.pc.walk_files(real_path)}
+            else:
+                real_path, folder_id = folder, 0
+            folder_present = present.setdefault(real_path, {})
             for index, (key, rec) in enumerate(group, start=1):
-                if key in copied:  # déjà copiée lors d'une exécution précédente
-                    continue
                 if self._time_left() < 60:
                     log.info("Budget de temps atteint pendant la création des albums "
                              "(%d copiées)", len(copied))
@@ -341,23 +404,46 @@ class AlbumBot:
                 if not self.cfg["albums"].get("copy", True):
                     copied[key] = {"folder": folder, "simulated": True}
                     continue
-                try:
-                    result = self.pc.copy_file(int(key), folder)
-                except PCloudError as exc:
-                    log.warning("Copie impossible %s : %s", rec["path"], exc)
-                    continue
-                new_id = result.get("metadata", {}).get("fileid")
-                if new_id and self.cfg["albums"].get("rename_chronologically", True):
-                    stamp = (rec.get("taken_at") or "")[:10] or "0000-00-00"
-                    target = f"{stamp}_{index:04d}{Path(rec['name']).suffix.lower()}"
-                    try:
-                        self.pc.rename_file(new_id, target)
-                    except PCloudError as exc:
-                        log.debug("Renommage ignoré (%s)", exc)
-                copied[key] = {"folder": folder, "order": index}
-                self._maybe_flush()
+                if key in copied:
+                    # déjà copiée selon l'état : on ne recopie que si la copie
+                    # n'est PLUS réellement présente dans le dossier d/album visé
+                    # (dossier supprimé, déplacé ou mal classé entre-temps).
+                    # Contrôle par empreinte de contenu.
+                    if rec.get("hash") and rec["hash"] in folder_present:
+                        continue
+                    log.info("Copie déclarée mais absente de %s, on recopie : %s",
+                             real_path, rec.get("path"))
+                    copied.pop(key, None)
+                ok = self._copy_one(key, rec, folder_id, index,
+                                    used_names.setdefault(folder, set()))
+                if ok:
+                    copied[key] = {"folder": folder, "order": index}
+                    if rec.get("hash"):
+                        folder_present.setdefault(rec["hash"], set())
+                    self._maybe_flush()
+                else:
+                    # on n'inscrit PAS la clé dans `copied` : elle sera retentée
+                    copied.pop(key, None)
 
-        log.info("Albums terminés : %d photo(s) copiée(s)", len(copied))
+        # ---------------------------------------------------------- vérification réelle
+        present = self._album_index()
+        missing: list[str] = []
+        for key, rec in kept.items():
+            digest = rec.get("hash")
+            if not digest:
+                continue
+            wanted = f"{self.albums_root}/{sanitize_folder(rec.get('country', 'Inconnu'))}/{sanitize_folder(rec.get('step', 'Sans_date'))}"
+            real_path = folder_cache.get(wanted, (wanted, 0))[0]
+            if digest not in present.get(real_path, {}):
+                missing.append(key)
+        if missing:
+            log.error("%d photo(s) retenue(s) absente(s) des albums après copie", len(missing))
+            self.state["phase"] = "copy"
+            self.flush(force=True)
+            return False
+
+        log.info("Albums terminés et vérifiés : %d photo(s) copiée(s), 0 absente(s)",
+                 len(copied))
         self.state["phase"] = "done"
         self.flush(force=True)
         return True
@@ -414,7 +500,16 @@ class AlbumBot:
         self.pc.create_folder(self.work_dir)
         self.load_state()
         if self.state.get("phase") == "done":
-            log.info("Traitement déjà terminé. Rien à faire.")
+            # Le travail est « terminé » selon l'état, mais l'état peut être
+            # devenu faux (dossier album supprimé à la main, corbeille pCloud,
+            # déplacement de fichiers...). On contrôle donc la présence RÉELLE
+            # avant de conclure : c'est le contrôle qui manquait.
+            log.info("État « terminé » : on contrôle la présence réelle dans les albums.")
+            self.load_timeline()
+            if self.copy_phase():
+                log.info("Albums vérifiés : rien à refaire.")
+            else:
+                log.warning("Des photos manquent : le robot les recopie au prochain tour.")
             self.write_dashboard()
             return
         self.load_timeline()
