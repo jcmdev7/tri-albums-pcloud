@@ -1,19 +1,19 @@
 {
   "schema_version": 3,
-  "updated": "2026-12-19T11:21:59.029346+00:00",
+  "updated": "2026-12-19T11:32:12.208877+00:00",
   "phase": "scan",
-  "progress": 0.0887,
+  "progress": 0.1064,
   "totals": {
     "images": 38564,
-    "analysed": 5700,
+    "analysed": 6840,
     "kept": 0,
     "copied": 0,
     "failed": 0
   },
   "reasons": {
-    "exposition": 199,
-    "brule": 98,
-    "flou": 70,
+    "exposition": 225,
+    "brule": 100,
+    "flou": 71,
     "illisible": 42,
     "capture_ecran": 32
   },
