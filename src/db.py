@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS photos (
     path TEXT NOT NULL,
     name TEXT NOT NULL,
     size INTEGER NOT NULL,
-    hash INTEGER NOT NULL,
+    hash TEXT NOT NULL,
     width INTEGER,
     height INTEGER,
     pcloud_created TEXT,
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS photos (
 
     dest_fileid INTEGER,
     dest_name TEXT,
-    dest_hash INTEGER,
+    dest_hash TEXT,
     dest_size INTEGER,
     copy_status TEXT NOT NULL DEFAULT 'pending',
     copy_error TEXT
@@ -117,6 +117,13 @@ class StateDB:
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.executescript(SCHEMA_SQL)
+        # Migration automatique si une base vide précédente avait hash en INTEGER (uint64 pCloud > int64 SQLite)
+        cols = {r["name"]: r["type"].upper() for r in self.conn.execute("PRAGMA table_info(photos)").fetchall()}
+        if cols.get("hash") == "INTEGER":
+            cnt = int(self.conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0])
+            if cnt == 0:
+                self.conn.execute("DROP TABLE photos")
+                self.conn.executescript(SCHEMA_SQL)
         self.conn.commit()
 
     def close(self) -> None:
@@ -229,7 +236,7 @@ class StateDB:
         fileid: int,
         dest_fileid: int,
         dest_name: str,
-        dest_hash: int,
+        dest_hash: str,
         dest_size: int,
     ) -> None:
         self.conn.execute(
@@ -239,7 +246,7 @@ class StateDB:
                 copy_status = 'copied', copy_error = NULL
             WHERE fileid = ?
             """,
-            (dest_fileid, dest_name, dest_hash, dest_size, fileid),
+            (dest_fileid, dest_name, str(dest_hash), dest_size, fileid),
         )
 
     def mark_copy_failed(self, fileid: int, error: str) -> None:

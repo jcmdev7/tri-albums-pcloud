@@ -278,7 +278,7 @@ class PhotoSortPipeline:
             "path": entry.path,
             "name": entry.name,
             "size": entry.size,
-            "hash": entry.hash,
+            "hash": str(entry.hash),
             "width": entry.width,
             "height": entry.height,
             "pcloud_created": entry.created,
@@ -376,9 +376,9 @@ class PhotoSortPipeline:
 
         # 1. Doublons exacts (même hash pCloud -> garder la meilleure)
         if self.cfg["filters"].get("dedup_exact", True):
-            by_hash: dict[int, list[Any]] = {}
+            by_hash: dict[str, list[Any]] = {}
             for r in candidates:
-                by_hash.setdefault(int(r["hash"]), []).append(r)
+                by_hash.setdefault(str(r["hash"]), []).append(r)
             after_exact: list[Any] = []
             for group in by_hash.values():
                 if len(group) == 1:
@@ -540,7 +540,7 @@ class PhotoSortPipeline:
                     fileid=fileid,
                     dest_fileid=dest["fileid"],
                     dest_name=dest["name"],
-                    dest_hash=dest["hash"],
+                    dest_hash=str(dest["hash"]),
                     dest_size=dest["size"],
                 )
             except Exception as exc:

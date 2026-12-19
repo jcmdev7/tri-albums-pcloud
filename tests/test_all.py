@@ -295,8 +295,8 @@ class TestEndToEndPipeline(unittest.TestCase):
         img_unknown = _make_textured_jpeg(seed=40)
 
         source_files = [
-            (FileEntry(1, "IMG_1.jpg", "/00 Photos Voyage/Vrac/IMG_1.jpg", len(img_hanoi_1), "image/jpeg", "", "", 1001), img_hanoi_1),
-            (FileEntry(2, "IMG_1_copy.jpg", "/00 Photos Voyage/Vrac/IMG_1_copy.jpg", len(img_hanoi_1), "image/jpeg", "", "", 1001), img_hanoi_1),  # doublon exact
+            (FileEntry(1, "IMG_1.jpg", "/00 Photos Voyage/Vrac/IMG_1.jpg", len(img_hanoi_1), "image/jpeg", "", "", 18446744073709551615), img_hanoi_1),
+            (FileEntry(2, "IMG_1_copy.jpg", "/00 Photos Voyage/Vrac/IMG_1_copy.jpg", len(img_hanoi_1), "image/jpeg", "", "", 18446744073709551615), img_hanoi_1),  # doublon exact uint64 max
             (FileEntry(3, "IMG_2.jpg", "/00 Photos Voyage/Vrac/IMG_2.jpg", len(img_hanoi_burst), "image/jpeg", "", "", 1002), img_hanoi_burst),  # rafale
             (FileEntry(4, "IMG_3.jpg", "/00 Photos Voyage/Vrac/IMG_3.jpg", len(img_kyoto), "image/jpeg", "", "", 1003), img_kyoto),
             (FileEntry(5, "DSC_5.jpg", "/00 Photos Voyage/105 SINGAPOUR/DSC_5.jpg", len(img_sg_folder), "image/jpeg", "", "", 1004), img_sg_folder),
