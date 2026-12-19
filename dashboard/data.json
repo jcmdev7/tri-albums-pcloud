@@ -1,10 +1,10 @@
 {
   "schema_version": 3,
-  "updated": "2026-12-19T10:35:00+00:00",
-  "phase": "init",
+  "updated": "2026-12-19T10:28:33.025887+00:00",
+  "phase": "scan",
   "progress": 0.0,
   "totals": {
-    "images": 0,
+    "images": 38564,
     "analysed": 0,
     "kept": 0,
     "copied": 0,
@@ -13,5 +13,5 @@
   "reasons": {},
   "countries": [],
   "vault_ready": false,
-  "last_error": null
+  "last_error": "OverflowError: Python int too large to convert to SQLite INTEGER"
 }
