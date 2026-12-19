@@ -156,6 +156,12 @@ class TestGeoAndConfig(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pc.reset_albums_folder(forbidden)
 
+    def test_download_bytes_returns_none_on_pcloud_2055(self):
+        from src.pcloud import PCloudError
+        pc = PCloudClient(token="dummy")
+        pc.call = lambda *args, **kwargs: (_ for _ in ()).throw(PCloudError(2055, "File or folder not found."))
+        self.assertIsNone(pc.download_bytes("/_Tri_Polarsteps_Bot/_bot", "state_v3.sqlite.gz"))
+
     def test_geocoder_special_cases(self):
         geo = get_geo_engine()
         # France & Norvège (ISO_A2 == -99 dans Natural Earth 110m -> doit marcher via ISO_A2_EH !)

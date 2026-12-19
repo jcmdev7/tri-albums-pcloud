@@ -64,7 +64,10 @@ jobs:
           BOT=$!
 
           while kill -0 "$BOT" 2>/dev/null; do
-            sleep 600
+            for _ in $(seq 1 60); do
+              kill -0 "$BOT" 2>/dev/null || break
+              sleep 10
+            done
             publier
           done
 

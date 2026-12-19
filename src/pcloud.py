@@ -25,6 +25,7 @@ log = logging.getLogger("pcloud")
 
 RETRYABLE_CODES = {4000, 5000, 5001, 5002}
 AUTH_ERROR_CODES = {1000, 2000, 2094, 2095}
+NOT_FOUND_CODES = {2002, 2005, 2009, 2055}
 
 IMAGE_EXTENSIONS = {
     "jpg", "jpeg", "png", "heic", "heif", "webp", "bmp", "tif", "tiff",
@@ -133,7 +134,7 @@ class PCloudClient:
         try:
             data = self.listfolder(path=folder_path)
         except PCloudError as exc:
-            if exc.code in (2002, 2005, 2009):
+            if exc.code in NOT_FOUND_CODES:
                 log.warning("Dossier pCloud introuvable : %s", folder_path)
                 return
             raise
@@ -313,7 +314,7 @@ class PCloudClient:
         try:
             data = self.call("stat", path=full_path)
         except PCloudError as exc:
-            if exc.code in (2002, 2005, 2009):
+            if exc.code in NOT_FOUND_CODES:
                 return None
             raise
         fileid = int(data["metadata"]["fileid"])
