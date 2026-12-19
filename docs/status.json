@@ -1,21 +1,21 @@
 {
   "schema_version": 3,
-  "updated": "2026-12-19T10:41:48.861313+00:00",
+  "updated": "2026-12-19T10:51:49.263084+00:00",
   "phase": "scan",
-  "progress": 0.0187,
+  "progress": 0.0364,
   "totals": {
     "images": 38564,
-    "analysed": 1200,
+    "analysed": 2340,
     "kept": 0,
     "copied": 0,
     "failed": 0
   },
   "reasons": {
+    "exposition": 104,
+    "flou": 33,
     "capture_ecran": 32,
-    "exposition": 23,
-    "flou": 19,
-    "illisible": 8,
-    "brule": 4
+    "brule": 32,
+    "illisible": 21
   },
   "countries": [],
   "vault_ready": false,
