@@ -1,27 +1,17 @@
 {
-  "updated": "2026-12-17T15:36:40+00:00",
-  "phase": "scan",
-  "progress": 1.0,
+  "schema_version": 3,
+  "updated": "2026-12-19T10:35:00+00:00",
+  "phase": "init",
+  "progress": 0.0,
   "totals": {
-    "images": 13616,
-    "analysed": 13616,
+    "images": 0,
+    "analysed": 0,
     "kept": 0,
-    "copied_verified": 0,
-    "copied_missing": 0
+    "copied": 0,
+    "failed": 0
   },
-  "reasons": {
-    "total_images": 13616,
-    "illisible": 155,
-    "brule": 522,
-    "flou": 146,
-    "document": 45,
-    "exposition": 384,
-    "capture_ecran": 54,
-    "raw_non_supporte": 1
-  },
-  "city_stats": {
-    "within_threshold": 0,
-    "indeterminate": 0
-  },
-  "countries": []
+  "reasons": {},
+  "countries": [],
+  "vault_ready": false,
+  "last_error": null
 }

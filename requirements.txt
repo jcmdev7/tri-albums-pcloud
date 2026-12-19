@@ -1,6 +1,8 @@
 requests>=2.31
 PyYAML>=6.0
-Pillow>=10.2
-pillow-heif>=0.15
+Pillow>=10.4
+pillow-heif>=0.18
 numpy>=1.26
-reverse-geocoder>=1.5.1
+imagehash>=4.3.1
+shapely>=2.0
+cryptography>=42.0

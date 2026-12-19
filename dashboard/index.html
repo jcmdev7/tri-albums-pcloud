@@ -3,120 +3,827 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Robot albums photos — progression</title>
+<title>Carnet de Voyage & Albums Photos</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" crossorigin="">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css" crossorigin="">
 <style>
-  :root { --bg:#0f172a; --card:#1e293b; --fg:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#4ade80; }
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --card: #1e293b;
+    --border: #334155;
+    --fg: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent2: #22c55e;
+    --gold: #f59e0b;
+    --danger: #f87171;
+  }
   * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg);
-         font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  .wrap { max-width: 900px; margin: 0 auto; padding: 24px 16px 60px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .muted { color: var(--muted); font-size: 13px; }
-  .card { background: var(--card); border-radius: 12px; padding: 16px; margin-top: 16px; }
-  .bar { height: 12px; background:#0b1220; border-radius: 999px; overflow: hidden; margin-top: 10px; }
-  .bar > i { display:block; height:100%; width:0; background: linear-gradient(90deg,#0ea5e9,#4ade80); transition: width .6s; }
-  .grid { display:grid; grid-template-columns: repeat(auto-fit,minmax(120px,1fr)); gap: 12px; margin-top: 12px; }
-  .kpi { background:#0b1220; border-radius: 10px; padding: 12px; }
-  .kpi b { display:block; font-size: 22px; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; height: 100%; }
+
+  header {
+    position: sticky; top: 0; z-index: 900;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 12px 18px; background: rgba(11, 17, 32, 0.94); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { font-size: 16px; margin: 0; letter-spacing: 0.2px; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #0f2942; color: var(--accent); border: 1px solid #1e4b73; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tab {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    padding: 7px 13px; border-radius: 8px; cursor: pointer; font-weight: 500; font-size: 13px;
+  }
+  .tab:hover { color: var(--fg); background: var(--panel); }
+  .tab.active { background: var(--card); color: var(--fg); border-color: var(--border); }
+  .btn {
+    background: var(--accent); color: #082f49; border: none; border-radius: 8px;
+    padding: 7px 13px; font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  .btn:hover { filter: brightness(1.08); }
+  .btn-ghost {
+    background: var(--card); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer;
+  }
+  .btn-ghost:hover { border-color: var(--accent); }
+  .btn-gold { background: var(--gold); color: #1c1917; border: none; border-radius: 8px; padding: 7px 12px; font-weight: 600; font-size: 13px; cursor: pointer; }
+
+  main { max-width: 1440px; margin: 0 auto; padding: 16px; }
+  .view { display: none; }
+  .view.active { display: block; }
+
+  /* Verrouillage */
+  .lock-box {
+    max-width: 460px; margin: 48px auto; padding: 28px; border-radius: 16px;
+    background: var(--panel); border: 1px solid var(--border); text-align: center;
+  }
+  .lock-box h2 { margin: 0 0 8px; font-size: 19px; }
+  .lock-box p { color: var(--muted); margin: 0 0 18px; font-size: 13px; }
+  .lock-box input[type="password"], .lock-box input[type="text"] {
+    width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); font-size: 15px; margin-bottom: 12px;
+  }
+  .lock-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; font-size: 12px; color: var(--muted); }
+  .err { color: var(--danger); font-size: 13px; margin-top: 10px; }
+
+  /* Carte + Timeline */
+  .map-layout { display: grid; grid-template-columns: 320px 1fr; gap: 14px; height: calc(100vh - 110px); min-height: 520px; }
+  @media (max-width: 900px) {
+    .map-layout { grid-template-columns: 1fr; height: auto; }
+    #map { height: 55vh !important; }
+  }
+  .sidebar {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .sidebar-head { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .sidebar-head select, .sidebar-head input {
+    width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); margin-top: 6px; font-size: 13px;
+  }
+  .step-list { overflow-y: auto; flex: 1; padding: 8px; }
+  .step-item {
+    padding: 10px 11px; border-radius: 10px; cursor: pointer; margin-bottom: 6px;
+    border: 1px solid transparent; background: rgba(30, 41, 59, 0.45);
+  }
+  .step-item:hover { background: var(--card); border-color: var(--border); }
+  .step-item.active { background: #0f2942; border-color: var(--accent); }
+  .step-title { font-weight: 600; font-size: 13px; display: flex; justify-content: space-between; gap: 8px; }
+  .step-meta { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  #map { width: 100%; height: 100%; border-radius: 14px; border: 1px solid var(--border); background: #0f172a; }
+  .photo-pin {
+    width: 34px; height: 34px; border-radius: 50%; border: 2px solid #fff;
+    overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.45); background: #1e293b;
+  }
+  .photo-pin img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+  /* Galerie */
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px; margin-bottom: 14px;
+  }
+  .toolbar select, .toolbar input {
+    padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); font-size: 13px;
+  }
+  .toolbar .spacer { flex: 1; }
+  .gallery-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 12px;
+  }
+  .photo-card {
+    position: relative; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; overflow: hidden; cursor: pointer; transition: transform .15s, border-color .15s;
+  }
+  .photo-card:hover { transform: translateY(-2px); border-color: var(--accent); }
+  .photo-thumb { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; display: block; background: #0f172a; }
+  .photo-info { padding: 8px 10px; }
+  .photo-place { font-weight: 600; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .photo-date { color: var(--muted); font-size: 11px; }
+  .fav-btn {
+    position: absolute; top: 8px; right: 8px; width: 30px; height: 30px; border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.25); background: rgba(11,17,32,0.72);
+    color: #cbd5e1; font-size: 16px; cursor: pointer; display: flex; align-items: center; justify-content: center;
+  }
+  .fav-btn.on { color: var(--gold); border-color: var(--gold); background: rgba(28,25,23,0.9); }
+  .load-more { text-align: center; margin: 22px 0; }
+
+  /* Suivi du robot */
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 16px; }
+  .bar { height: 12px; background: var(--bg); border-radius: 999px; overflow: hidden; margin: 12px 0; border: 1px solid var(--border); }
+  .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .5s; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 12px; }
+  .kpi { background: var(--card); border-radius: 10px; padding: 14px; }
+  .kpi b { display: block; font-size: 24px; font-variant-numeric: tabular-nums; }
   .kpi span { color: var(--muted); font-size: 12px; }
-  table { width:100%; border-collapse: collapse; margin-top: 8px; }
-  th, td { text-align:left; padding: 8px 6px; border-bottom: 1px solid #0b1220; font-size: 14px; }
-  th { color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; }
+  .chip { display: inline-block; background: var(--card); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 999px; padding: 4px 10px; font-size: 12px; margin: 4px 6px 0 0; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
-  .chip { display:inline-block; background:#0b1220; color:var(--muted); border-radius: 999px;
-          padding: 3px 10px; font-size: 12px; margin: 3px 4px 0 0; }
-  .done { color: var(--ok); }
-  .err { color:#f87171; }
+
+  /* Lightbox */
+  .lb {
+    position: fixed; inset: 0; z-index: 2000; background: rgba(2, 6, 23, 0.94);
+    display: none; flex-direction: column; align-items: center; justify-content: center; padding: 18px;
+  }
+  .lb.open { display: flex; }
+  .lb-img-wrap { position: relative; max-width: 94vw; max-height: 78vh; display: flex; align-items: center; justify-content: center; }
+  .lb-img { max-width: 92vw; max-height: 76vh; border-radius: 8px; box-shadow: 0 12px 40px rgba(0,0,0,0.6); }
+  .lb-nav {
+    position: fixed; top: 50%; transform: translateY(-50%);
+    background: rgba(30,41,59,0.85); color: #fff; border: 1px solid var(--border);
+    width: 44px; height: 44px; border-radius: 50%; font-size: 22px; cursor: pointer;
+  }
+  .lb-prev { left: 16px; }
+  .lb-next { right: 16px; }
+  .lb-close { position: fixed; top: 16px; right: 18px; }
+  .lb-bar {
+    margin-top: 14px; width: 100%; max-width: 920px; display: flex; flex-wrap: wrap;
+    align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px;
+  }
+  .muted { color: var(--muted); }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>Robot de tri des photos — progression</h1>
-  <div class="muted" id="updated">Chargement…</div>
 
-  <div class="card">
-    <div id="phase" class="muted">Phase : —</div>
-    <div class="bar"><i id="progress"></i></div>
-    <div class="grid">
-      <div class="kpi"><b id="k-images">–</b><span>photos trouvées</span></div>
-      <div class="kpi"><b id="k-analysed">–</b><span>analysées</span></div>
-      <div class="kpi"><b id="k-kept">–</b><span>retenues</span></div>
-      <div class="kpi"><b id="k-copied">–</b><span>copiées en album</span></div>
+<header>
+  <div class="brand">
+    <h1>Carnet de Voyage &amp; Albums</h1>
+    <span class="badge" id="hdr-status">Chargement…</span>
+  </div>
+  <nav class="tabs">
+    <button class="tab active" data-view="map">🗺️ Parcours</button>
+    <button class="tab" data-view="gallery">📸 Galerie &amp; Album (<span id="hdr-count">0</span>)</button>
+    <button class="tab" data-view="status">🤖 Suivi du tri</button>
+  </nav>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <button class="btn-gold" id="btn-export-favs" style="display:none;">★ Exporter favoris (<span id="fav-count">0</span>)</button>
+    <button class="btn-ghost" id="btn-lock" style="display:none;">🔒 Verrouiller</button>
+  </div>
+</header>
+
+<main>
+  <!-- Écran de verrouillage (pour Parcours & Galerie) -->
+  <section id="lock-screen" class="lock-box" style="display:none;">
+    <h2>🔒 Accès privé à vos photos</h2>
+    <p id="lock-help">
+      Vos photos et votre parcours sont chiffrés (AES-256).<br>
+      Entrez votre code d’accès (trouvable dans <code>/_Tri_Polarsteps_Bot/_bot/code_acces_web.txt</code> sur votre pCloud, ou votre secret <code>WEB_PASSWORD</code>).
+    </p>
+    <form id="unlock-form">
+      <input type="password" id="pwd-input" placeholder="Code d’accès (ex. VOYAGE-XXXX-XXXX)" autocomplete="current-password" required>
+      <div class="lock-row">
+        <label><input type="checkbox" id="remember-chk" checked> Mémoriser sur cet appareil</label>
+        <button type="button" class="btn-ghost" style="padding:4px 8px;font-size:11px;" id="toggle-pwd">Afficher</button>
+      </div>
+      <button type="submit" class="btn" style="width:100%;">Déverrouiller le carnet</button>
+    </form>
+    <div id="lock-err" class="err"></div>
+  </section>
+
+  <!-- Vue 1 : Carte & Parcours Polarsteps -->
+  <section id="view-map" class="view active">
+    <div id="map-content" class="map-layout" style="display:none;">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <div style="font-weight:600;">Étapes Polarsteps &amp; Pays</div>
+          <select id="map-trip-filter"><option value="">Tous les voyages</option></select>
+          <select id="map-country-filter"><option value="">Tous les pays</option></select>
+        </div>
+        <div class="step-list" id="step-list"></div>
+      </aside>
+      <div id="map"></div>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
-    <div class="muted">Motifs d'écartement</div>
-    <div id="reasons"></div>
-  </div>
+  <!-- Vue 2 : Galerie & Préparation Album Photo -->
+  <section id="view-gallery" class="view">
+    <div id="gallery-content" style="display:none;">
+      <div class="toolbar">
+        <select id="gal-country"><option value="">Tous les pays</option></select>
+        <select id="gal-place"><option value="">Toutes les villes / étapes</option></select>
+        <select id="gal-year"><option value="">Toutes les années</option></select>
+        <select id="gal-sort">
+          <option value="date_asc">Date (chronologique)</option>
+          <option value="date_desc">Date (récentes d’abord)</option>
+          <option value="score_desc">Meilleures photos d’abord</option>
+        </select>
+        <input type="text" id="gal-search" placeholder="Rechercher lieu, date, fichier…">
+        <label style="font-size:13px;cursor:pointer;display:flex;align-items:center;gap:5px;">
+          <input type="checkbox" id="gal-fav-only"> ★ Favoris uniquement
+        </label>
+        <span class="spacer"></span>
+        <span class="muted" id="gal-summary">0 photo</span>
+      </div>
+      <div class="gallery-grid" id="gallery-grid"></div>
+      <div class="load-more">
+        <button class="btn-ghost" id="btn-more" style="display:none;">Charger plus de photos</button>
+      </div>
+    </div>
+  </section>
 
-  <div class="card">
-    <div class="muted">Photos retenues par pays</div>
-    <table>
-      <thead><tr><th>Pays</th><th class="num">Photos</th><th>Étapes</th></tr></thead>
-      <tbody id="countries"></tbody>
-    </table>
+  <!-- Vue 3 : Suivi public du robot -->
+  <section id="view-status" class="view">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div>
+          <strong id="st-phase" style="font-size:16px;">Phase : —</strong>
+          <div class="muted" id="st-updated">Dernière mise à jour : —</div>
+        </div>
+        <button class="btn-ghost" id="btn-refresh-status">Actualiser</button>
+      </div>
+      <div class="bar"><i id="st-bar"></i></div>
+      <div id="st-error" class="err" style="display:none;"></div>
+      <div class="kpis">
+        <div class="kpi"><b id="k-images">0</b><span>photos trouvées</span></div>
+        <div class="kpi"><b id="k-analysed">0</b><span>analysées</span></div>
+        <div class="kpi"><b id="k-kept">0</b><span>retenues (belles)</span></div>
+        <div class="kpi"><b id="k-copied">0</b><span>copiées en album</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="muted" style="margin-bottom:6px;">Photos écartées (tri équilibré)</div>
+      <div id="st-reasons"><span class="muted">Aucun rejet pour le moment.</span></div>
+    </div>
+
+    <div class="card">
+      <div class="muted">Avancement par pays</div>
+      <table>
+        <thead><tr><th>Pays</th><th class="num">Retenues</th><th class="num">Copiées</th><th>Principales villes / étapes</th></tr></thead>
+        <tbody id="st-countries"><tr><td colspan="4" class="muted">En attente du premier run V3…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<!-- Visionneuse plein écran -->
+<div class="lb" id="lightbox">
+  <button class="btn-ghost lb-close" id="lb-close">✕ Fermer</button>
+  <button class="lb-nav lb-prev" id="lb-prev">‹</button>
+  <button class="lb-nav lb-next" id="lb-next">›</button>
+  <div class="lb-img-wrap">
+    <img class="lb-img" id="lb-img" alt="">
+  </div>
+  <div class="lb-bar">
+    <div>
+      <strong id="lb-title"></strong>
+      <div class="muted" id="lb-meta" style="font-size:12px;"></div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button class="btn-ghost" id="lb-fav">☆ Favori album</button>
+    </div>
   </div>
 </div>
 
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js" crossorigin=""></script>
 <script>
-// Sur un Static Space Hugging Face, remplacez cette valeur par l'URL brute
-// de votre dépôt, ex. :
-//   https://raw.githubusercontent.com/<utilisateur>/<depot>/main/dashboard/data.json
-const DATA_URL = "./data.json";
+// Détection automatique de la source des données (local GitHub Pages ou raw GitHub pour Hugging Face Space)
+const GITHUB_RAW_BASE = "https://raw.githubusercontent.com/jcmdev7/tri-albums-pcloud/main/docs";
+const STORAGE_PWD_KEY = "tri_voyage_pwd_v3";
+const STORAGE_FAV_KEY = "tri_voyage_favs_v3";
 
-const LABELS = {
-  flou: "Floues", exposition: "Mal exposées", brule: "Brûlées",
-  capture_ecran: "Captures d'écran", document: "Documents/tickets",
-  resolution_trop_faible: "Trop petites", doublon_exact: "Doublons exacts",
-  rafale: "Rafales", hors_top_n: "Hors top N", illisible: "Illisibles",
-  raw_non_supporte: "Formats RAW", fichier_trop_gros: "Fichiers trop gros",
+const PHASES = {
+  init: "Prêt à démarrer (V3 propre)",
+  scan: "1/3 — Analyse EXIF, GPS et qualité des photos",
+  select: "2/3 — Dédoublonnage et classement par lieu/date",
+  copy: "3/3 — Copie des albums sur pCloud",
+  done: "Terminé — Albums et carnet prêts"
 };
-const PHASES = { scan: "Analyse des photos", select: "Tri et sélection",
-                 copy: "Création des albums", done: "Terminé" };
 
-function txt(id, value) { document.getElementById(id).textContent = value; }
+const REASONS_FR = {
+  flou: "Floues",
+  exposition: "Sous/surexposées",
+  brule: "Brûlées/bouchées",
+  capture_ecran: "Captures d’écran",
+  document: "Documents/tickets",
+  resolution_trop_faible: "Trop petites (<0.7 MP)",
+  doublon_exact: "Doublons exacts",
+  rafale_ou_doublon_visuel: "Rafales / doublons visuels",
+  illisible: "Illisibles",
+  raw_non_supporte: "Fichiers RAW",
+  fichier_trop_gros: "Fichiers >80 Mo"
+};
 
-async function refresh() {
-  try {
-    const res = await fetch(DATA_URL + "?t=" + Date.now(), { cache: "no-store" });
-    if (!res.ok) throw new Error(res.status);
-    const data = await res.json();
-    render(data);
-  } catch (err) {
-    txt("updated", "Aucune donnée disponible pour le moment.");
-    document.getElementById("updated").classList.add("err");
+const SOURCE_FR = {
+  exif_gps: "GPS EXIF",
+  polarsteps_trace: "Trace Polarsteps",
+  polarsteps_step: "Étape Polarsteps",
+  folder_hint: "Dossier source",
+  unknown: "À vérifier"
+};
+
+let activeView = "map";
+let vaultData = null;       // Données déchiffrées
+let allPhotos = [];         // Liste normalisée des photos
+let filteredPhotos = [];    // Liste filtrée courante dans la galerie
+let shownCount = 0;
+let lbIndex = -1;
+let favSet = new Set(JSON.parse(localStorage.getItem(STORAGE_FAV_KEY) || "[]"));
+
+let mapObj = null;
+let routeLayer = null;
+let stepLayer = null;
+let clusterLayer = null;
+
+async function fetchJsonWithFallback(filename) {
+  const urls = ["./" + filename, GITHUB_RAW_BASE + "/" + filename];
+  for (const u of urls) {
+    try {
+      const res = await fetch(u + "?t=" + Date.now(), { cache: "no-store" });
+      if (res.ok) return await res.json();
+    } catch (_) {}
+  }
+  return null;
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function gunzipBytes(bytes) {
+  const ds = new DecompressionStream("gzip");
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+async function decryptVault(envelope, password) {
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
+  const aesKey = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: b64ToBytes(envelope.salt), iterations: envelope.iter, hash: "SHA-256" },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["decrypt"]
+  );
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: b64ToBytes(envelope.iv) },
+    aesKey,
+    b64ToBytes(envelope.ct)
+  );
+  let bytes = new Uint8Array(plainBuf);
+  if (envelope.gzip) bytes = await gunzipBytes(bytes);
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+function thumbUrl(fileid, size = "400x400", crop = 1) {
+  return `${vaultData.pcloud_host}/getpubthumb?code=${encodeURIComponent(vaultData.publink_code)}&fileid=${fileid}&size=${size}&crop=${crop}`;
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+}
+
+// ---------------- Navigation ----------------
+function switchView(view) {
+  activeView = view;
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.view === view));
+  document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+  document.getElementById("view-" + view).classList.add("active");
+
+  const needUnlock = (view === "map" || view === "gallery") && !vaultData;
+  document.getElementById("lock-screen").style.display = needUnlock ? "block" : "none";
+  if (view === "map" && vaultData && mapObj) {
+    setTimeout(() => mapObj.invalidateSize(), 60);
   }
 }
 
-function render(data) {
+document.querySelectorAll(".tab").forEach(btn => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+
+// ---------------- Suivi du robot ----------------
+async function loadStatus() {
+  const data = await fetchJsonWithFallback("status.json") || await fetchJsonWithFallback("data.json");
+  if (!data) {
+    document.getElementById("hdr-status").textContent = "Hors ligne";
+    return;
+  }
   const t = data.totals || {};
-  txt("updated", "Dernière mise à jour : " + (data.updated || "—"));
-  txt("phase", "Phase : " + (PHASES[data.phase] || data.phase || "—"));
-  txt("k-images", t.images ?? 0);
-  txt("k-analysed", t.analysed ?? 0);
-  txt("k-kept", t.kept ?? 0);
-  txt("k-copied", t.copied ?? 0);
-  document.getElementById("progress").style.width = Math.round((data.progress || 0) * 100) + "%";
+  const pct = Math.round((data.progress || 0) * 100);
+  document.getElementById("hdr-status").textContent = `${PHASES[data.phase] ? data.phase.toUpperCase() : "V3"} · ${pct}%`;
+  document.getElementById("st-phase").textContent = "Phase : " + (PHASES[data.phase] || data.phase || "—");
+  document.getElementById("st-updated").textContent = "Dernière mise à jour : " + (data.updated ? new Date(data.updated).toLocaleString("fr-FR") : "—");
+  document.getElementById("st-bar").style.width = pct + "%";
+  document.getElementById("k-images").textContent = (t.images ?? 0).toLocaleString("fr-FR");
+  document.getElementById("k-analysed").textContent = (t.analysed ?? 0).toLocaleString("fr-FR");
+  document.getElementById("k-kept").textContent = (t.kept ?? 0).toLocaleString("fr-FR");
+  document.getElementById("k-copied").textContent = (t.copied ?? 0).toLocaleString("fr-FR");
 
-  const reasons = Object.entries(data.reasons || {})
-    .filter(([k, v]) => LABELS[k] && typeof v === "number" && v > 0)
-    .sort((a, b) => b[1] - a[1]);
-  document.getElementById("reasons").innerHTML = reasons.length
-    ? reasons.map(([k, v]) => `<span class="chip">${LABELS[k] || k} : ${v}</span>`).join("")
-    : '<span class="muted">—</span>';
+  const errEl = document.getElementById("st-error");
+  if (data.last_error) {
+    errEl.style.display = "block";
+    errEl.textContent = "Erreur signalée : " + data.last_error;
+  } else {
+    errEl.style.display = "none";
+  }
 
-  const rows = (data.countries || []).map(c => {
-    const steps = Object.entries(c.steps || {}).sort((a, b) => b[1] - a[1]).slice(0, 8)
-      .map(([name, n]) => `${name} (${n})`).join(", ");
-    return `<tr><td>${c.name}</td><td class="num">${c.kept}</td><td class="muted">${steps || "—"}</td></tr>`;
-  });
-  document.getElementById("countries").innerHTML =
-    rows.join("") || '<tr><td colspan="3" class="muted">Aucun album pour l\'instant.</td></tr>';
+  const reasons = Object.entries(data.reasons || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+  document.getElementById("st-reasons").innerHTML = reasons.length
+    ? reasons.map(([k, v]) => `<span class="chip">${esc(REASONS_FR[k] || k)} : <b>${v.toLocaleString("fr-FR")}</b></span>`).join("")
+    : '<span class="muted">Aucun rejet pour le moment.</span>';
+
+  const countries = data.countries || [];
+  document.getElementById("st-countries").innerHTML = countries.length
+    ? countries.map(c => {
+        const places = Object.entries(c.steps || {}).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([p, n]) => `${esc(p)} (${n})`).join(", ");
+        return `<tr><td><b>${esc(c.name)}</b></td><td class="num">${c.kept.toLocaleString("fr-FR")}</td><td class="num">${(c.copied || 0).toLocaleString("fr-FR")}</td><td class="muted">${places || "—"}</td></tr>`;
+      }).join("")
+    : '<tr><td colspan="4" class="muted">En attente du premier run V3…</td></tr>';
+
+  // Si aucun coffre encore généré, montrer le suivi par défaut
+  if (!data.vault_ready && !vaultData) {
+    switchView("status");
+  }
 }
 
-refresh();
-setInterval(refresh, 5 * 60 * 1000);
+// ---------------- Déverrouillage du coffre ----------------
+async function tryUnlock(password, save = false) {
+  const errEl = document.getElementById("lock-err");
+  errEl.textContent = "Déchiffrement en cours…";
+  const envelope = await fetchJsonWithFallback("vault.enc.json");
+  if (!envelope) {
+    errEl.textContent = "Le carnet de photos sera disponible dès que le robot aura copié les premières photos (voir onglet Suivi du tri).";
+    return false;
+  }
+  try {
+    vaultData = await decryptVault(envelope, password.trim());
+    if (save) localStorage.setItem(STORAGE_PWD_KEY, password.trim());
+    errEl.textContent = "";
+    hydrateApp();
+    return true;
+  } catch (e) {
+    vaultData = null;
+    errEl.textContent = "Code d’accès incorrect.";
+    return false;
+  }
+}
+
+function hydrateApp() {
+  const d = vaultData.dict || { countries: [], places: [], sources: [] };
+  allPhotos = (vaultData.photos || []).map(p => ({
+    id: p[0],
+    date: p[1] || "",
+    year: (p[1] || "").slice(0, 4),
+    country: d.countries[p[2]] || "_A_verifier",
+    place: d.places[p[3]] || "Autres",
+    source: d.sources[p[4]] || "unknown",
+    lat: p[5],
+    lon: p[6],
+    score: p[7] || 0,
+    dir: p[8] || "",
+    name: p[9] || ""
+  }));
+
+  document.getElementById("hdr-count").textContent = allPhotos.length.toLocaleString("fr-FR");
+  document.getElementById("lock-screen").style.display = "none";
+  document.getElementById("map-content").style.display = "grid";
+  document.getElementById("gallery-content").style.display = "block";
+  document.getElementById("btn-lock").style.display = "inline-block";
+  document.getElementById("btn-export-favs").style.display = "inline-block";
+
+  updateFavCounter();
+  populateFilters();
+  initMap();
+  renderMap();
+  applyGalleryFilters();
+  if (activeView === "map" && mapObj) setTimeout(() => mapObj.invalidateSize(), 80);
+}
+
+// ---------------- Filtres ----------------
+function populateFilters() {
+  const countries = [...new Set(allPhotos.map(p => p.country))].sort((a, b) => a.localeCompare(b, "fr"));
+  const years = [...new Set(allPhotos.map(p => p.year).filter(Boolean))].sort();
+
+  const fill = (id, list, labelAll) => {
+    const sel = document.getElementById(id);
+    sel.innerHTML = `<option value="">${labelAll}</option>` + list.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+  };
+  fill("gal-country", countries, "Tous les pays");
+  fill("map-country-filter", countries, "Tous les pays");
+  fill("gal-year", years, "Toutes les années");
+
+  const tripSel = document.getElementById("map-trip-filter");
+  tripSel.innerHTML = `<option value="">Tous les voyages (${(vaultData.trips || []).length})</option>` +
+    (vaultData.trips || []).map(t => `<option value="${esc(t.id)}">${esc(t.name)} (${t.start || "?"})</option>`).join("");
+
+  updatePlaceDropdown();
+}
+
+function updatePlaceDropdown() {
+  const c = document.getElementById("gal-country").value;
+  const places = [...new Set(allPhotos.filter(p => !c || p.country === c).map(p => p.place))].sort((a, b) => a.localeCompare(b, "fr"));
+  const sel = document.getElementById("gal-place");
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">Toutes les villes / étapes</option>` + places.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+  if (places.includes(cur)) sel.value = cur;
+}
+
+// ---------------- Carte Leaflet ----------------
+function initMap() {
+  if (mapObj) return;
+  mapObj = L.map("map", { zoomControl: true }).setView([20, 15], 2);
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+    maxZoom: 19,
+    attribution: "&copy; OpenStreetMap &copy; CARTO"
+  }).addTo(mapObj);
+  routeLayer = L.layerGroup().addTo(mapObj);
+  stepLayer = L.layerGroup().addTo(mapObj);
+  clusterLayer = L.markerClusterGroup({ maxClusterRadius: 48, showCoverageOnHover: false });
+  mapObj.addLayer(clusterLayer);
+}
+
+function renderMap() {
+  if (!mapObj || !vaultData) return;
+  routeLayer.clearLayers();
+  stepLayer.clearLayers();
+  clusterLayer.clearLayers();
+
+  const tripFilter = document.getElementById("map-trip-filter").value;
+  const countryFilter = document.getElementById("map-country-filter").value;
+  const bounds = [];
+
+  // 1. Tracé GPS Polarsteps
+  const byTrip = {};
+  for (const pt of (vaultData.trace || [])) {
+    if (tripFilter && pt[0] !== tripFilter) continue;
+    (byTrip[pt[0]] = byTrip[pt[0]] || []).push([pt[2], pt[3]]);
+  }
+  const palette = ["#38bdf8", "#f59e0b", "#22c55e", "#e879f9", "#fb7185", "#a78bfa"];
+  Object.values(byTrip).forEach((coords, i) => {
+    if (coords.length >= 2) {
+      L.polyline(coords, { color: palette[i % palette.length], weight: 3, opacity: 0.78 }).addTo(routeLayer);
+    }
+  });
+
+  // 2. Étapes Polarsteps (liste latérale + marqueurs)
+  const steps = (vaultData.steps || []).filter(s =>
+    (!tripFilter || s.trip === tripFilter) && (!countryFilter || s.country === countryFilter)
+  );
+  const stepListEl = document.getElementById("step-list");
+  if (steps.length) {
+    stepListEl.innerHTML = steps.map((s, idx) => `
+      <div class="step-item" data-idx="${idx}">
+        <div class="step-title"><span>${esc(s.name)}</span><span class="muted">${esc(s.start)}</span></div>
+        <div class="step-meta">${esc(s.country || "—")}${s.trip_name ? " · " + esc(s.trip_name) : ""}</div>
+      </div>
+    `).join("");
+    steps.forEach((s, idx) => {
+      if (s.lat != null && s.lon != null) {
+        bounds.push([s.lat, s.lon]);
+        const mk = L.circleMarker([s.lat, s.lon], {
+          radius: 6, color: "#fff", weight: 2, fillColor: "#f59e0b", fillOpacity: 0.95
+        }).bindPopup(`<b>${esc(s.name)}</b><br><small>${esc(s.country)} · ${esc(s.start)}</small><br><button class="btn" style="margin-top:6px;padding:4px 8px;font-size:12px;" onclick="openPlaceInGallery('${esc(s.country)}','${esc(s.name)}')">Voir les photos</button>`);
+        mk.addTo(stepLayer);
+      }
+      stepListEl.querySelector(`.step-item[data-idx="${idx}"]`).addEventListener("click", () => {
+        if (s.lat != null && s.lon != null) mapObj.setView([s.lat, s.lon], 11);
+        openPlaceInGallery(s.country, "");
+      });
+    });
+  } else {
+    // Repli par pays si pas d'étapes
+    const countryCounts = {};
+    allPhotos.forEach(p => { countryCounts[p.country] = (countryCounts[p.country] || 0) + 1; });
+    stepListEl.innerHTML = Object.entries(countryCounts).sort((a, b) => b[1] - a[1]).map(([c, n]) => `
+      <div class="step-item" onclick="openPlaceInGallery('${esc(c)}','')">
+        <div class="step-title"><span>${esc(c)}</span><span class="muted">${n} photos</span></div>
+      </div>
+    `).join("");
+  }
+
+  // 3. Marqueurs photos géolocalisées (regroupés en clusters)
+  const geoPhotos = allPhotos.filter(p =>
+    p.lat != null && p.lon != null && (!countryFilter || p.country === countryFilter)
+  );
+  // Limite fluide à 4000 pins géographiques représentatifs si très dense (la galerie affiche toujours 100% des photos)
+  const stride = Math.max(1, Math.floor(geoPhotos.length / 4000));
+  for (let i = 0; i < geoPhotos.length; i += stride) {
+    const p = geoPhotos[i];
+    bounds.push([p.lat, p.lon]);
+    const icon = L.divIcon({
+      className: "",
+      html: `<div class="photo-pin"><img loading="lazy" src="${thumbUrl(p.id, "80x80", 1)}" alt=""></div>`,
+      iconSize: [34, 34],
+      iconAnchor: [17, 17]
+    });
+    const m = L.marker([p.lat, p.lon], { icon });
+    m.on("click", () => {
+      filteredPhotos = geoPhotos;
+      openLightbox(i);
+    });
+    clusterLayer.addLayer(m);
+  }
+
+  if (bounds.length) mapObj.fitBounds(bounds, { padding: [30, 30], maxZoom: 12 });
+}
+
+window.openPlaceInGallery = function(country, searchPlace) {
+  document.getElementById("gal-country").value = country || "";
+  updatePlaceDropdown();
+  document.getElementById("gal-search").value = searchPlace || "";
+  applyGalleryFilters();
+  switchView("gallery");
+};
+
+// ---------------- Galerie ----------------
+function applyGalleryFilters() {
+  const c = document.getElementById("gal-country").value;
+  const pl = document.getElementById("gal-place").value;
+  const yr = document.getElementById("gal-year").value;
+  const q = document.getElementById("gal-search").value.trim().toLowerCase();
+  const favOnly = document.getElementById("gal-fav-only").checked;
+  const sort = document.getElementById("gal-sort").value;
+
+  filteredPhotos = allPhotos.filter(p => {
+    if (c && p.country !== c) return false;
+    if (pl && p.place !== pl) return false;
+    if (yr && p.year !== yr) return false;
+    if (favOnly && !favSet.has(p.id)) return false;
+    if (q) {
+      const hay = `${p.country} ${p.place} ${p.date} ${p.name} ${p.dir}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (sort === "date_asc") filteredPhotos.sort((a, b) => (a.date || "9999").localeCompare(b.date || "9999"));
+  else if (sort === "date_desc") filteredPhotos.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  else if (sort === "score_desc") filteredPhotos.sort((a, b) => b.score - a.score);
+
+  document.getElementById("gal-summary").textContent = `${filteredPhotos.length.toLocaleString("fr-FR")} photo(s)`;
+  document.getElementById("gallery-grid").innerHTML = "";
+  shownCount = 0;
+  renderMorePhotos();
+}
+
+function renderMorePhotos() {
+  const grid = document.getElementById("gallery-grid");
+  const batch = filteredPhotos.slice(shownCount, shownCount + 80);
+  const frag = document.createDocumentFragment();
+
+  batch.forEach((p, offset) => {
+    const idx = shownCount + offset;
+    const card = document.createElement("div");
+    card.className = "photo-card";
+    const isFav = favSet.has(p.id);
+    card.innerHTML = `
+      <img class="photo-thumb" loading="lazy" src="${thumbUrl(p.id, "400x400", 1)}" alt="${esc(p.name)}">
+      <button class="fav-btn ${isFav ? "on" : ""}" title="Ajouter aux favoris album">${isFav ? "★" : "☆"}</button>
+      <div class="photo-info">
+        <div class="photo-place">${esc(p.country)} · ${esc(p.place)}</div>
+        <div class="photo-date">${esc(p.date || "Date inconnue")} · ★${p.score}</div>
+      </div>
+    `;
+    card.querySelector(".fav-btn").addEventListener("click", e => {
+      e.stopPropagation();
+      toggleFav(p.id, e.currentTarget);
+    });
+    card.addEventListener("click", () => openLightbox(idx));
+    frag.appendChild(card);
+  });
+
+  grid.appendChild(frag);
+  shownCount += batch.length;
+  document.getElementById("btn-more").style.display = shownCount < filteredPhotos.length ? "inline-block" : "none";
+}
+
+// ---------------- Favoris Album ----------------
+function toggleFav(fileid, btnEl) {
+  if (favSet.has(fileid)) favSet.delete(fileid);
+  else favSet.add(fileid);
+  localStorage.setItem(STORAGE_FAV_KEY, JSON.stringify([...favSet]));
+  updateFavCounter();
+  if (btnEl) {
+    const on = favSet.has(fileid);
+    btnEl.classList.toggle("on", on);
+    btnEl.textContent = on ? "★" : "☆";
+  }
+}
+
+function updateFavCounter() {
+  document.getElementById("fav-count").textContent = favSet.size;
+}
+
+document.getElementById("btn-export-favs").addEventListener("click", () => {
+  const chosen = allPhotos.filter(p => favSet.has(p.id));
+  if (!chosen.length) {
+    alert("Cliquez sur l’étoile ☆ sur vos photos préférées pour constituer votre sélection d’album photo.");
+    return;
+  }
+  const lines = ["Date;Pays;Lieu;Dossier_pCloud;Fichier;Score"];
+  for (const p of chosen) {
+    lines.push(`${p.date};"${p.country}";"${p.place}";"/_Tri_Polarsteps_Bot/Albums_V2/${p.dir}";"${p.name}";${p.score}`);
+  }
+  const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "selection-album-photo.csv";
+  a.click();
+});
+
+// ---------------- Lightbox ----------------
+function openLightbox(idx) {
+  if (idx < 0 || idx >= filteredPhotos.length) return;
+  lbIndex = idx;
+  const p = filteredPhotos[idx];
+  document.getElementById("lb-img").src = thumbUrl(p.id, "1920x1024", 0);
+  document.getElementById("lb-title").textContent = `${p.country} — ${p.place}`;
+  document.getElementById("lb-meta").textContent = `${p.date || "Sans date"} · Preuve : ${SOURCE_FR[p.source] || p.source} · Dossier : ${p.dir}/${p.name}`;
+  const favBtn = document.getElementById("lb-fav");
+  const isFav = favSet.has(p.id);
+  favBtn.textContent = isFav ? "★ Dans mes favoris" : "☆ Ajouter aux favoris";
+  document.getElementById("lightbox").classList.add("open");
+}
+
+function closeLightbox() {
+  document.getElementById("lightbox").classList.remove("open");
+  document.getElementById("lb-img").src = "";
+}
+
+document.getElementById("lb-close").addEventListener("click", closeLightbox);
+document.getElementById("lb-prev").addEventListener("click", () => openLightbox((lbIndex - 1 + filteredPhotos.length) % filteredPhotos.length));
+document.getElementById("lb-next").addEventListener("click", () => openLightbox((lbIndex + 1) % filteredPhotos.length));
+document.getElementById("lb-fav").addEventListener("click", () => {
+  if (lbIndex < 0) return;
+  const p = filteredPhotos[lbIndex];
+  toggleFav(p.id);
+  document.getElementById("lb-fav").textContent = favSet.has(p.id) ? "★ Dans mes favoris" : "☆ Ajouter aux favoris";
+});
+document.addEventListener("keydown", e => {
+  if (!document.getElementById("lightbox").classList.contains("open")) return;
+  if (e.key === "Escape") closeLightbox();
+  if (e.key === "ArrowLeft") openLightbox((lbIndex - 1 + filteredPhotos.length) % filteredPhotos.length);
+  if (e.key === "ArrowRight") openLightbox((lbIndex + 1) % filteredPhotos.length);
+});
+
+// ---------------- Événements ----------------
+document.getElementById("unlock-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  await tryUnlock(document.getElementById("pwd-input").value, document.getElementById("remember-chk").checked);
+});
+document.getElementById("toggle-pwd").addEventListener("click", () => {
+  const inp = document.getElementById("pwd-input");
+  inp.type = inp.type === "password" ? "text" : "password";
+});
+document.getElementById("btn-lock").addEventListener("click", () => {
+  localStorage.removeItem(STORAGE_PWD_KEY);
+  location.reload();
+});
+document.getElementById("map-trip-filter").addEventListener("change", renderMap);
+document.getElementById("map-country-filter").addEventListener("change", renderMap);
+document.getElementById("gal-country").addEventListener("change", () => { updatePlaceDropdown(); applyGalleryFilters(); });
+document.getElementById("gal-place").addEventListener("change", applyGalleryFilters);
+document.getElementById("gal-year").addEventListener("change", applyGalleryFilters);
+document.getElementById("gal-sort").addEventListener("change", applyGalleryFilters);
+document.getElementById("gal-fav-only").addEventListener("change", applyGalleryFilters);
+document.getElementById("gal-search").addEventListener("input", applyGalleryFilters);
+document.getElementById("btn-more").addEventListener("click", renderMorePhotos);
+document.getElementById("btn-refresh-status").addEventListener("click", loadStatus);
+
+// ---------------- Démarrage ----------------
+(async function boot() {
+  await loadStatus();
+  const savedPwd = localStorage.getItem(STORAGE_PWD_KEY);
+  if (savedPwd) {
+    const ok = await tryUnlock(savedPwd, true);
+    if (!ok) switchView(activeView);
+  } else {
+    switchView(activeView);
+  }
+  setInterval(loadStatus, 5 * 60 * 1000);
+})();
 </script>
 </body>
 </html>

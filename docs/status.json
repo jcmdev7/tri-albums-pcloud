@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "updated": "2026-12-19T10:35:00+00:00",
+  "phase": "init",
+  "progress": 0.0,
+  "totals": {
+    "images": 0,
+    "analysed": 0,
+    "kept": 0,
+    "copied": 0,
+    "failed": 0
+  },
+  "reasons": {},
+  "countries": [],
+  "vault_ready": false,
+  "last_error": null
+}

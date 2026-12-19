@@ -1,0 +1,354 @@
+"""Suite de tests complète pour la refonte V3 (pCloud, SQLite, EXIF, Géo, Polarsteps, Tri, Web chiffré)."""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from src.config import config_fingerprint, load_config
+from src.db import StateDB
+from src.exif_vision import analyze_image_bytes, parse_date_from_filename
+from src.geo import get_geo_engine
+from src.pcloud import FileEntry, PCloudClient
+from src.pipeline import PhotoSortPipeline
+from src.polarsteps import parse_polarsteps_documents
+from src.resolver import build_album_rel_dir, resolve_photo_location
+from src.web_export import decrypt_vault_payload, encrypt_vault_payload
+
+
+def _make_textured_jpeg(
+    width: int = 1200,
+    height: int = 900,
+    seed: int = 1,
+    exif_dt: str | None = None,
+    gps: tuple[float, float] | None = None,
+    camera_make: str | None = "Apple",
+    camera_model: str | None = "iPhone 14",
+    blur: bool = False,
+    dark: bool = False,
+) -> bytes:
+    """Crée une vraie image JPEG en mémoire avec EXIF/GPS optionnels."""
+    rng = np.random.default_rng(seed)
+    if dark:
+        arr = np.full((height, width, 3), 8, dtype=np.uint8)
+    elif blur:
+        # Image uniforme presque plate -> variance Laplacien ~0
+        grad = np.linspace(110, 140, width, dtype=np.uint8)
+        arr = np.tile(grad[None, :, None], (height, 1, 3))
+    else:
+        # Motif haute fréquence bien net et bien exposé
+        base = rng.integers(60, 200, size=(height // 4, width // 4, 3), dtype=np.uint8)
+        arr = np.repeat(np.repeat(base, 4, axis=0), 4, axis=1)[:height, :width]
+        # Ajout de lignes contrastées pour une netteté franche
+        arr[::12, :, :] = 30
+        arr[:, ::12, :] = 225
+
+    img = Image.fromarray(arr, mode="RGB")
+    exif = Image.Exif()
+    if camera_make:
+        exif[271] = camera_make
+    if camera_model:
+        exif[272] = camera_model
+    if exif_dt:
+        exif[306] = exif_dt
+        exif[0x8769] = {36867: exif_dt, 36881: "+00:00"}
+    if gps is not None:
+        lat, lon = gps
+        lat_ref = "N" if lat >= 0 else "S"
+        lon_ref = "E" if lon >= 0 else "W"
+
+        def _dms(val: float):
+            v = abs(val)
+            d = int(v)
+            m = int((v - d) * 60)
+            s = round(((v - d) * 60 - m) * 60, 4)
+            return (float(d), float(m), float(s))
+
+        exif[0x8825] = {1: lat_ref, 2: _dms(lat), 3: lon_ref, 4: _dms(lon)}
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90, exif=exif.tobytes())
+    return buf.getvalue()
+
+
+class FakePCloud:
+    """Simulation fidèle en mémoire de PCloudClient pour tester le pipeline complet."""
+
+    def __init__(self, source_files: list[tuple[FileEntry, bytes]], polar_docs: list[tuple[FileEntry, bytes]]):
+        self.source_files = {e.fileid: (e, b) for e, b in source_files}
+        self.polar_docs = {e.fileid: (e, b) for e, b in polar_docs}
+        self.storage: dict[tuple[str, str], bytes] = {}
+        self.folders: dict[str, int] = {"/": 0}
+        self.next_folder_id = 100
+        self.next_file_id = 50000
+        self.copied_files: dict[int, dict] = {}
+        self.reset_calls: list[str] = []
+
+    def walk_files(self, folder_path: str):
+        prefix = folder_path.rstrip("/") + "/"
+        if folder_path.startswith("/_Tri_Polarsteps_Bot/polarsteps"):
+            for e, _ in self.polar_docs.values():
+                if e.path.startswith(prefix):
+                    yield e
+            return
+        for e, _ in self.source_files.values():
+            if e.path.startswith(prefix):
+                yield e
+
+    def read_bytes(self, fileid: int) -> bytes:
+        if fileid in self.source_files:
+            return self.source_files[fileid][1]
+        if fileid in self.polar_docs:
+            return self.polar_docs[fileid][1]
+        raise KeyError(fileid)
+
+    def ensure_folder(self, path: str) -> tuple[str, int]:
+        cleaned = "/" + "/".join(p for p in path.strip("/").split("/") if p)
+        if cleaned not in self.folders:
+            self.next_folder_id += 1
+            self.folders[cleaned] = self.next_folder_id
+        return cleaned, self.folders[cleaned]
+
+    def reset_albums_folder(self, albums_root: str) -> tuple[str, int]:
+        self.reset_calls.append(albums_root)
+        self.copied_files.clear()
+        return self.ensure_folder(albums_root)
+
+    def upload_bytes(self, content: bytes, folder_path: str, filename: str) -> dict:
+        self.storage[(folder_path.rstrip("/"), filename)] = content
+        return {"result": 0}
+
+    def download_bytes(self, folder_path: str, filename: str) -> bytes | None:
+        return self.storage.get((folder_path.rstrip("/"), filename))
+
+    def copy_file_to(self, source_fileid: int, target_folderid: int, target_name: str) -> dict:
+        src_entry, _ = self.source_files[source_fileid]
+        self.next_file_id += 1
+        dest = {
+            "fileid": self.next_file_id,
+            "name": target_name,
+            "size": src_entry.size,
+            "hash": src_entry.hash,
+            "folderid": target_folderid,
+        }
+        self.copied_files[self.next_file_id] = dest
+        return dest
+
+    def get_or_create_folder_publink(self, folder_path: str) -> str:
+        return "PUBLINK_TEST_CODE_123"
+
+
+class TestGeoAndConfig(unittest.TestCase):
+    def test_config_loads_and_protects_sources(self):
+        cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+        self.assertEqual(cfg["albums_root"], "/_Tri_Polarsteps_Bot/Albums_V2")
+        self.assertEqual(len(config_fingerprint(cfg)), 16)
+
+    def test_reset_guard_refuses_protected_paths(self):
+        pc = PCloudClient(token="dummy")
+        for forbidden in ("/00 Photos Voyage", "/_Tri_Polarsteps_Bot/Albums", "/_Tri_Polarsteps_Bot/polarsteps_main", "/_Tri_Polarsteps_Bot/_bot"):
+            with self.assertRaises(ValueError):
+                pc.reset_albums_folder(forbidden)
+
+    def test_geocoder_special_cases(self):
+        geo = get_geo_engine()
+        # France & Norvège (ISO_A2 == -99 dans Natural Earth 110m -> doit marcher via ISO_A2_EH !)
+        self.assertEqual(geo.country_from_coords(48.8566, 2.3522).code, "FR")
+        self.assertEqual(geo.country_from_coords(59.9139, 10.7522).code, "NO")
+        # Singapour (micro-État)
+        self.assertEqual(geo.country_from_coords(1.3521, 103.8198).code, "SG")
+        # Fidji / Taveuni (antiméridien)
+        self.assertEqual(geo.country_from_coords(-16.83, -179.90).code, "FJ")
+        # Japon + ville majeure Tokyo
+        jp = geo.country_from_coords(35.6762, 139.6503)
+        self.assertEqual(jp.code, "JP")
+        city = geo.nearest_city(35.6762, 139.6503, country_code="JP")
+        self.assertIsNotNone(city)
+        self.assertEqual(city.name, "Tokyo")
+
+    def test_folder_hints(self):
+        geo = get_geo_engine()
+        c1, p1 = geo.hint_from_folder_path("/00 Photos Voyage/105 SINGAPOUR/IMG_01.jpg")
+        self.assertEqual((c1.code, p1), ("SG", "Singapour"))
+        c2, p2 = geo.hint_from_folder_path("/00 Photos Voyage/101 Tam Coc (baie D Halong)/DSC001.jpg")
+        self.assertEqual(c2.code, "VN")
+        c3, p3 = geo.hint_from_folder_path("/00 Photos Voyage/108 BALI/IMG_99.jpg")
+        self.assertEqual((c3.code, p3), ("ID", "Bali"))
+        c4, _ = geo.hint_from_folder_path("/00 Photos Voyage/00 appareil photo/Nouvelle Zelande/P01.jpg")
+        self.assertEqual(c4.code, "NZ")
+
+
+class TestExifVisionAndCrypto(unittest.TestCase):
+    def test_exif_gps_and_quality(self):
+        cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+        jpg = _make_textured_jpeg(exif_dt="2020:01:15 10:20:30", gps=(21.0285, 105.8542))
+        res = analyze_image_bytes(jpg, "IMG_1001.jpg", None, cfg["filters"])
+        self.assertIsNone(res.tech_reject)
+        self.assertEqual(res.taken_source, "exif")
+        self.assertTrue(res.taken_at.startswith("2020-01-15T10:20:30"))
+        self.assertAlmostEqual(res.gps_lat, 21.0285, places=2)
+        self.assertAlmostEqual(res.gps_lon, 105.8542, places=2)
+        self.assertIsNotNone(res.phash)
+        self.assertGreater(res.quality_score, 30.0)
+
+    def test_rejects_blur_and_dark_and_screenshot(self):
+        cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+        blur_jpg = _make_textured_jpeg(blur=True)
+        self.assertEqual(analyze_image_bytes(blur_jpg, "IMG_1.jpg", None, cfg["filters"]).tech_reject, "flou")
+        dark_jpg = _make_textured_jpeg(dark=True)
+        self.assertEqual(analyze_image_bytes(dark_jpg, "IMG_2.jpg", None, cfg["filters"]).tech_reject, "exposition")
+        shot_jpg = _make_textured_jpeg(camera_make=None, camera_model=None)
+        self.assertEqual(analyze_image_bytes(shot_jpg, "Screenshot_20230501.png", None, cfg["filters"]).tech_reject, "capture_ecran")
+
+    def test_filename_date_parsing(self):
+        dt, prec = parse_date_from_filename("IMG_20230412_091530.jpg")
+        self.assertEqual(prec, "second")
+        self.assertEqual(dt.strftime("%Y-%m-%d %H:%M:%S"), "2023-04-12 09:15:30")
+
+    def test_vault_aes_gcm_roundtrip(self):
+        payload = {"publink_code": "XYZ123", "photos": [[1, "2020-01-15 10:00:00", 0, 0, 0, 21.03, 105.85, 82.5, "Viêt Nam/2020-01 - Hanoi", "2020-01-15_100000_0001.jpg"]]}
+        enc = encrypt_vault_payload(payload, "MonSecretSolide!")
+        self.assertEqual(enc["alg"], "AES-256-GCM")
+        self.assertNotIn("XYZ123", json.dumps(enc))
+        dec = decrypt_vault_payload(enc, "MonSecretSolide!")
+        self.assertEqual(dec, payload)
+        with self.assertRaises(Exception):
+            decrypt_vault_payload(enc, "MauvaisMotDePasse")
+
+
+class TestPolarstepsAndResolver(unittest.TestCase):
+    def test_pcloud_upload_date_never_forces_polarsteps(self):
+        cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+        trip_json = json.dumps({
+            "id": 42,
+            "name": "Asie 2020",
+            "all_steps": [{
+                "id": 1,
+                "display_name": "Hanoi",
+                "start_time": 1578700800,  # 2020-01-11
+                "location": {"lat": 21.0285, "lon": 105.8542, "country_code": "VN"},
+            }],
+        }).encode("utf-8")
+        tl = parse_polarsteps_documents([("/polar/asie/trip.json", trip_json)])
+        # Photo avec date d'upload pCloud (NON fiable) -> ne doit PAS être forcée au Viêt Nam
+        dec = resolve_photo_location(
+            source_path="/00 Photos Voyage/Vrac/DSC0001.jpg",
+            taken_at="2020-01-11T12:00:00+00:00",
+            taken_source="pcloud",
+            gps_lat=None,
+            gps_lon=None,
+            timeline=tl,
+            cfg=cfg,
+        )
+        self.assertIsNone(dec.country_name)
+        self.assertEqual(dec.source, "unknown")
+        self.assertEqual(build_album_rel_dir(dec.country_name, dec.city_name, dec.step_name, None, "pcloud"), "_A_verifier/Sans_date")
+
+
+class TestEndToEndPipeline(unittest.TestCase):
+    def test_full_pipeline_with_resume_and_idempotence(self):
+        cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+        cfg["runtime"]["flush_every_files"] = 2
+
+        trip_json = json.dumps({
+            "id": 101,
+            "name": "Tour Asie",
+            "all_steps": [
+                {
+                    "id": 1,
+                    "display_name": "Hanoi",
+                    "start_time": 1578700800,  # 2020-01-11T00:00:00Z
+                    "location": {"lat": 21.0285, "lon": 105.8542, "country_code": "VN"},
+                },
+                {
+                    "id": 2,
+                    "display_name": "Kyoto",
+                    "start_time": 1681257600,  # 2023-04-12T00:00:00Z
+                    "location": {"lat": 35.0116, "lon": 135.7681, "country_code": "JP"},
+                },
+            ],
+        }).encode("utf-8")
+        locs_json = json.dumps({
+            "locations": [
+                {"lat": 21.0285, "lon": 105.8542, "time": 1578740400},  # 2020-01-11T11:00:00Z
+                {"lat": 35.0116, "lon": 135.7681, "time": 1681290000},  # 2023-04-12T09:00:00Z
+            ]
+        }).encode("utf-8")
+
+        img_hanoi_1 = _make_textured_jpeg(seed=10, exif_dt="2020:01:11 11:15:00")
+        img_hanoi_burst = _make_textured_jpeg(seed=10, exif_dt="2020:01:11 11:15:02")  # même scène 2s après -> rafale
+        img_kyoto = _make_textured_jpeg(seed=20, exif_dt="2023:04:12 09:05:00", gps=(35.0116, 135.7681))
+        img_sg_folder = _make_textured_jpeg(seed=30)  # appareil photo sans GPS ni date, dans dossier Singapour
+        img_blur = _make_textured_jpeg(blur=True)
+        img_unknown = _make_textured_jpeg(seed=40)
+
+        source_files = [
+            (FileEntry(1, "IMG_1.jpg", "/00 Photos Voyage/Vrac/IMG_1.jpg", len(img_hanoi_1), "image/jpeg", "", "", 1001), img_hanoi_1),
+            (FileEntry(2, "IMG_1_copy.jpg", "/00 Photos Voyage/Vrac/IMG_1_copy.jpg", len(img_hanoi_1), "image/jpeg", "", "", 1001), img_hanoi_1),  # doublon exact
+            (FileEntry(3, "IMG_2.jpg", "/00 Photos Voyage/Vrac/IMG_2.jpg", len(img_hanoi_burst), "image/jpeg", "", "", 1002), img_hanoi_burst),  # rafale
+            (FileEntry(4, "IMG_3.jpg", "/00 Photos Voyage/Vrac/IMG_3.jpg", len(img_kyoto), "image/jpeg", "", "", 1003), img_kyoto),
+            (FileEntry(5, "DSC_5.jpg", "/00 Photos Voyage/105 SINGAPOUR/DSC_5.jpg", len(img_sg_folder), "image/jpeg", "", "", 1004), img_sg_folder),
+            (FileEntry(6, "BLUR.jpg", "/00 Photos Voyage/Vrac/BLUR.jpg", len(img_blur), "image/jpeg", "", "", 1005), img_blur),
+            (FileEntry(7, "MYSTERE.jpg", "/00 Photos Voyage/Vrac/MYSTERE.jpg", len(img_unknown), "image/jpeg", "", "", 1006), img_unknown),
+        ]
+        polar_docs = [
+            (FileEntry(901, "trip.json", "/_Tri_Polarsteps_Bot/polarsteps_main/asie/trip.json", len(trip_json), "application/json", "", "", 9001), trip_json),
+            (FileEntry(902, "locations.json", "/_Tri_Polarsteps_Bot/polarsteps_main/asie/locations.json", len(locs_json), "application/json", "", "", 9002), locs_json),
+        ]
+
+        pc = FakePCloud(source_files, polar_docs)
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = Path(tmp) / "docs"
+            dash_dir = Path(tmp) / "dashboard"
+
+            # Run 1 complet
+            bot1 = PhotoSortPipeline(cfg=cfg, pc=pc, docs_dir=docs_dir, dashboard_dir=dash_dir)
+            try:
+                bot1.run()
+            finally:
+                bot1.close()
+
+            self.assertEqual(pc.reset_calls, ["/_Tri_Polarsteps_Bot/Albums_V2"])
+            status = json.loads((docs_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["phase"], "done")
+            self.assertEqual(status["totals"]["analysed"], 7)
+            # Gardées : 1 Hanoi + 1 Kyoto + 1 Singapour + 1 Mystère (_A_verifier) = 4
+            # Rejetées : 1 floue + 1 doublon exact + 1 rafale = 3
+            self.assertEqual(status["totals"]["kept"], 4)
+            self.assertEqual(status["totals"]["copied"], 4)
+            self.assertTrue(status["vault_ready"])
+
+            # Vérifier le code d'accès écrit sur pCloud et le déchiffrement du coffre web
+            note = pc.download_bytes("/_Tri_Polarsteps_Bot/_bot", "code_acces_web.txt").decode("utf-8")
+            access_code = [line.strip() for line in note.splitlines() if line.strip().startswith("VOYAGE-")][0]
+            vault_enc = json.loads((docs_dir / "vault.enc.json").read_text(encoding="utf-8"))
+            vault = decrypt_vault_payload(vault_enc, access_code)
+            self.assertEqual(vault["publink_code"], "PUBLINK_TEST_CODE_123")
+            self.assertEqual(len(vault["photos"]), 4)
+            self.assertEqual(len(vault["steps"]), 2)
+            self.assertEqual(len(vault["trace"]), 2)
+            countries_in_vault = set(vault["dict"]["countries"])
+            self.assertIn("Viêt Nam", countries_in_vault)
+            self.assertIn("Japon", countries_in_vault)
+            self.assertIn("Singapour", countries_in_vault)
+            self.assertIn("_A_verifier", countries_in_vault)
+
+            # Run 2 : recharge depuis SQLite gzippé sur pCloud -> idempotence stricte (0 nouveau reset, 0 nouvelle copie)
+            copied_count_before = len(pc.copied_files)
+            bot2 = PhotoSortPipeline(cfg=cfg, pc=pc, docs_dir=docs_dir, dashboard_dir=dash_dir)
+            try:
+                bot2.run()
+            finally:
+                bot2.close()
+            self.assertEqual(len(pc.reset_calls), 1)
+            self.assertEqual(len(pc.copied_files), copied_count_before)
+
+
+if __name__ == "__main__":
+    unittest.main()

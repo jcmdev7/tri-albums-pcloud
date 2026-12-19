@@ -1,527 +1,595 @@
-"""Pipeline du robot : scan reprenable, sélection, création des albums.
+"""Pipeline V3 propre : reset cible -> scan -> sélection -> copie -> export web.
 
-Le robot est NON DESTRUCTIF : il ne supprime ni ne modifie jamais les originaux,
-il se contente de copier (copyfile côté pCloud) les photos retenues dans les albums.
-Toute la progression est stockée dans le dossier de travail pCloud, ce qui permet
-de reprendre après une coupure (GitHub Actions limite chaque job à ~6 h).
+Chaque phase est idempotente, persistée dans SQLite et vérifiable.
+Aucun fichier original dans `/00 Photos Voyage` n'est jamais modifié ni déplacé.
 """
 
 from __future__ import annotations
 
-import gzip
-import json
 import logging
-import re
+import os
+import tempfile
 import time
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import Any
 
-from . import vision
-from .pcloud_api import FileEntry, PCloud, PCloudError
-from .polarsteps import Timeline, country_from_coords, load_timeline_from_documents, sanitize_folder
+import imagehash
+
+from .config import SCHEMA_VERSION, config_fingerprint
+from .db import StateDB
+from .exif_vision import analyze_image_bytes
+from .geo import GeoEngine, get_geo_engine
+from .pcloud import FileEntry, PCloudClient, PCloudError
+from .polarsteps import PolarstepsTimeline, parse_polarsteps_documents
+from .resolver import build_album_rel_dir, resolve_photo_location
+from .web_export import export_web_artifacts, generate_access_code
 
 log = logging.getLogger("pipeline")
 
-RAW_EXTS = {"cr2", "cr3", "nef", "arw", "dng", "raf", "rw2", "orf", "pef", "srw", "raw", "3fr"}
-DATE_PATTERNS = (
-    re.compile(r"(?P<y>20\d{2})(?P<m>\d{2})(?P<d>\d{2})[_\-T ](?P<H>\d{2})(?P<M>\d{2})(?P<S>\d{2})"),
-    re.compile(r"(?P<y>20\d{2})-(?P<m>\d{2})-(?P<d>\d{2})[ T](?P<H>\d{2})[.:](?P<M>\d{2})[.:](?P<S>\d{2})"),
-    re.compile(r"(?P<y>20\d{2})(?P<m>\d{2})(?P<d>\d{2})"),
-)
-
-STATE_FILE = "state.json.gz"
+STATE_FILENAME = "state_v3.sqlite.gz"
+ACCESS_CODE_FILENAME = "code_acces_web.txt"
 
 
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
+def _quality_rank_key(row: Any) -> tuple:
+    """Clé de tri pour départager doublons et rafales : EXIF/GPS > qualité > résolution."""
+    has_gps = 1 if row["gps_lat"] is not None else 0
+    has_exif = 1 if row["taken_source"] == "exif" else 0
+    score = float(row["quality_score"] or 0.0)
+    mp = float(row["megapixels"] or 0.0)
+    return (has_gps, has_exif, score, mp, -int(row["fileid"]))
 
 
-def _date_from_filename(name: str) -> datetime | None:
-    for pattern in DATE_PATTERNS:
-        match = pattern.search(name)
-        if not match:
-            continue
-        parts = match.groupdict()
-        try:
-            return datetime(
-                int(parts["y"]), int(parts["m"]), int(parts["d"]),
-                int(parts.get("H") or 12), int(parts.get("M") or 0), int(parts.get("S") or 0),
-                tzinfo=timezone.utc,
-            )
-        except (TypeError, ValueError):
-            continue
-    return None
+def _safe_parse_iso(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    try:
+        return datetime.fromisoformat(val)
+    except ValueError:
+        return None
 
 
-def _date_from_pcloud(entry: FileEntry) -> datetime | None:
-    for value in (entry.created, entry.modified):
-        if not value:
-            continue
-        try:
-            return parsedate_to_datetime(value).astimezone(timezone.utc)
-        except (TypeError, ValueError):
-            continue
-    return None
-
-
-class AlbumBot:
-    def __init__(self, cfg: dict, client: PCloud, out_dir: Path):
+class PhotoSortPipeline:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        pc: PCloudClient,
+        docs_dir: Path,
+        dashboard_dir: Path,
+        work_local_dir: Path | None = None,
+        geo: GeoEngine | None = None,
+    ):
         self.cfg = cfg
-        self.pc = client
-        self.out_dir = out_dir
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.work_dir: str = cfg["work_dir"]
-        self.albums_root: str = cfg["albums_root"]
-        self.deadline = time.monotonic() + float(cfg["runtime"]["max_runtime_minutes"]) * 60
-        self.timeline = Timeline()
-        self.state: dict = {
-            "phase": "scan",
-            "analysis": {},
-            "kept": {},
-            "copied": {},
-            "stats": {},
-            "updated": None,
-        }
-        self._since_flush = 0
-        self._last_flush = time.monotonic()
+        self.pc = pc
+        self.docs_dir = docs_dir
+        self.dashboard_dir = dashboard_dir
+        self.geo = geo or get_geo_engine()
+        self.work_dir = cfg["work_dir"]
+        self.albums_root = cfg["albums_root"]
+        self.max_runtime_sec = float(cfg["runtime"]["max_runtime_minutes"]) * 60.0
+        self.flush_every_files = int(cfg["runtime"]["flush_every_files"])
+        self.flush_every_sec = float(cfg["runtime"]["flush_every_seconds"])
+        self._start_mono = time.monotonic()
+        self._last_flush = self._start_mono
+        self._dirty_count = 0
 
-    # --------------------------------------------------------------- persistance
-    def _state_path(self) -> str:
-        return f"{self.work_dir}/{STATE_FILE}"
+        if work_local_dir is None:
+            self._tmp_dir = tempfile.TemporaryDirectory(prefix="tri_v3_")
+            self.local_db_path = Path(self._tmp_dir.name) / "state_v3.sqlite"
+        else:
+            self._tmp_dir = None
+            work_local_dir.mkdir(parents=True, exist_ok=True)
+            self.local_db_path = work_local_dir / "state_v3.sqlite"
 
-    def load_state(self) -> None:
-        try:
-            raw = self.pc.download_to_bytes(self.work_dir, STATE_FILE)
-        except PCloudError as exc:
-            log.warning("État illisible (%s), on repart de zéro", exc)
-            raw = None
-        if raw:
-            try:
-                self.state = json.loads(gzip.decompress(raw).decode("utf-8"))
-                log.info("État rechargé : phase=%s, %d photo(s) déjà analysée(s)",
-                         self.state.get("phase"), len(self.state.get("analysis", {})))
-            except (OSError, ValueError) as exc:
-                log.warning("État corrompu (%s), on repart de zéro", exc)
+        self.db: StateDB | None = None
+        self.timeline = PolarstepsTimeline()
 
-    def flush(self, force: bool = False) -> None:
-        if not force and self._since_flush == 0:
-            return
-        self.state["updated"] = _now().isoformat()
-        payload = gzip.compress(json.dumps(self.state, separators=(",", ":")).encode("utf-8"))
-        try:
-            self.pc.upload_bytes(payload, self.work_dir, STATE_FILE)
-        except PCloudError as exc:
-            log.warning("Sauvegarde de l'état impossible : %s", exc)
-        self._since_flush = 0
-        self._last_flush = time.monotonic()
-        self.write_dashboard()
-        self.write_report()
-
-    def _maybe_flush(self) -> None:
-        self._since_flush += 1
-        if self._since_flush >= int(self.cfg["runtime"]["flush_every_files"]):
-            self.flush()
-        elif time.monotonic() - self._last_flush > 600:
-            self.flush()
+    def close(self) -> None:
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+        if self._tmp_dir is not None:
+            self._tmp_dir.cleanup()
+            self._tmp_dir = None
 
     def _time_left(self) -> float:
-        return self.deadline - time.monotonic()
+        return self.max_runtime_sec - (time.monotonic() - self._start_mono)
 
-    # --------------------------------------------------------------- Polarsteps
-    def load_timeline(self) -> None:
+    # ------------------------------------------------------------------ état & init
+    def load_or_init_state(self) -> StateDB:
+        fp = config_fingerprint(self.cfg)
+        raw = self.pc.download_bytes(self.work_dir, STATE_FILENAME)
+        db: StateDB | None = None
+
+        if raw:
+            try:
+                db = StateDB.from_gzip_bytes(raw, self.local_db_path)
+                stored_schema = db.get_meta("schema_version")
+                stored_fp = db.get_meta("config_hash")
+                if stored_schema != str(SCHEMA_VERSION):
+                    log.warning("Version de schéma changée (%s != %s) : redémarrage propre", stored_schema, SCHEMA_VERSION)
+                    db.close()
+                    self.local_db_path.unlink(missing_ok=True)
+                    db = None
+                elif stored_fp != fp:
+                    log.info("Paramètres de config modifiés : on relance la sélection (les analyses scannées sont conservées)")
+                    db.set_meta("config_hash", fp)
+                    if db.get_meta("phase") in ("copy", "done"):
+                        db.set_meta("phase", "select")
+                    db.commit()
+            except Exception as exc:
+                log.warning("Base SQLite distante illisible (%s), création d'une base neuve", exc)
+                if db is not None:
+                    db.close()
+                self.local_db_path.unlink(missing_ok=True)
+                db = None
+
+        if db is None:
+            db = StateDB(self.local_db_path)
+            db.set_meta("schema_version", str(SCHEMA_VERSION))
+            db.set_meta("config_hash", fp)
+            db.set_meta("phase", "scan")
+            db.set_meta("reset_v3_done", "0")
+            db.commit()
+
+        # Code d'accès web (secret WEB_PASSWORD prioritaire, sinon code généré stocké dans pCloud)
+        env_pwd = (os.environ.get("WEB_PASSWORD") or "").strip()
+        if env_pwd:
+            db.set_meta("web_access_code", env_pwd)
+        elif not db.get_meta("web_access_code"):
+            code = generate_access_code()
+            db.set_meta("web_access_code", code)
+            self._upload_access_code_note(code)
+
+        db.set_meta("last_error", "")
+        db.commit()
+        self.db = db
+        stats = db.summary_stats()
+        log.info(
+            "État SQLite V3 prêt : phase=%s | analysées=%d | retenues=%d | copiées=%d",
+            db.get_meta("phase"),
+            stats["analysed"],
+            stats["kept"],
+            stats["copied"],
+        )
+        return db
+
+    def _upload_access_code_note(self, code: str) -> None:
+        note = (
+            "Code d'accès pour déverrouiller votre page web d'albums photos :\n\n"
+            f"    {code}\n\n"
+            "Comment l'utiliser :\n"
+            "1. Ouvrez votre page web (GitHub Pages ou Hugging Face Space).\n"
+            "2. Cliquez sur 'Déverrouiller mes photos' et collez ce code.\n"
+            "3. Vous pouvez aussi définir votre propre mot de passe dans les secrets GitHub (WEB_PASSWORD).\n"
+        ).encode("utf-8")
+        try:
+            self.pc.upload_bytes(note, self.work_dir, ACCESS_CODE_FILENAME)
+        except PCloudError as exc:
+            log.warning("Impossible d'écrire %s sur pCloud : %s", ACCESS_CODE_FILENAME, exc)
+
+    def flush(self, force: bool = False) -> None:
+        assert self.db is not None
+        now = time.monotonic()
+        if not force and self._dirty_count < self.flush_every_files and (now - self._last_flush) < self.flush_every_sec:
+            return
+        self.db.set_meta("updated_at", datetime.now(timezone.utc).isoformat())
+        self.db.commit()
+
+        payload = self.db.export_gzip_bytes()
+        self.pc.upload_bytes(payload, self.work_dir, STATE_FILENAME)
+        export_web_artifacts(
+            self.db,
+            docs_dir=self.docs_dir,
+            dashboard_dir=self.dashboard_dir,
+            pcloud_host=self.cfg["pcloud"]["host"],
+            access_password=(os.environ.get("WEB_PASSWORD") or "").strip() or None,
+        )
+        self._dirty_count = 0
+        self._last_flush = now
+
+    # ------------------------------------------------------------------ Polarsteps
+    def load_polarsteps(self) -> None:
+        assert self.db is not None
         folder = self.cfg["polarsteps"]["pcloud_dir"]
-        documents: list[tuple[str, bytes]] = []
+        docs: list[tuple[str, bytes]] = []
         for entry in self.pc.walk_files(folder):
             if entry.name.lower().endswith(".json") and entry.size < 40_000_000:
                 try:
-                    documents.append((entry.name, self.pc.read_bytes(entry.fileid)))
+                    docs.append((entry.path, self.pc.read_bytes(entry.fileid)))
                 except PCloudError as exc:
-                    log.warning("Lecture impossible %s : %s", entry.path, exc)
-        self.timeline = load_timeline_from_documents(documents)
-        log.info("Polarsteps : %s", self.timeline.describe().splitlines()[0])
-        (self.out_dir / "polarsteps_debug.txt").write_text(self.timeline.describe(), encoding="utf-8")
-
-    def _resolve(self, entry: FileEntry, facts: vision.ImageFacts) -> dict:
-        taken = facts.taken_at or _date_from_filename(entry.name) or _date_from_pcloud(entry)
-        if taken is None:
-            return {"country": "Inconnu", "step": "Sans_date", "taken_at": None,
-                    "source": "date_inconnue", "gps": None}
-        if facts.gps:
-            country = country_from_coords(*facts.gps) or "Inconnu"
-            return {"country": country, "step": "Photos_avec_GPS", "taken_at": taken.isoformat(),
-                    "source": "exif_gps", "gps": list(facts.gps)}
-        res = self.timeline.resolve(
-            taken,
-            float(self.cfg["polarsteps"]["gps_match_hours"]),
-            int(self.cfg["polarsteps"].get("max_step_gap_days", 30)),
+                    log.warning("Lecture Polarsteps impossible (%s) : %s", entry.path, exc)
+        self.timeline = parse_polarsteps_documents(docs, geo=self.geo)
+        self.db.save_polarsteps(
+            [t.to_db_dict() for t in self.timeline.trips],
+            [s.to_db_dict() for s in self.timeline.steps],
+            [p.to_db_dict() for p in self.timeline.trace],
         )
-        return {"country": res.country, "step": res.step, "taken_at": taken.isoformat(),
-                "source": res.source, "gps": [res.lat, res.lon] if res.lat is not None else None}
+        log.info(
+            "Polarsteps chargé : %d voyage(s), %d étape(s), %d point(s) GPS",
+            len(self.timeline.trips),
+            len(self.timeline.steps),
+            len(self.timeline.trace),
+        )
 
-    # --------------------------------------------------------------- phase 1 : scan
+    # ------------------------------------------------------------------ Phase 0 : Reset unique d'Albums_V2
+    def ensure_clean_albums_root(self) -> None:
+        assert self.db is not None
+        if self.cfg["albums"].get("reset_on_first_v3_run", True) and self.db.get_meta("reset_v3_done") != "1":
+            self.pc.reset_albums_folder(self.albums_root)
+            self.db.set_meta("reset_v3_done", "1")
+            # Créer immédiatement le lien public sur Albums_V2 (utilisé pour les vignettes web)
+            try:
+                code = self.pc.get_or_create_folder_publink(self.albums_root)
+                self.db.set_meta("pcloud_publink_code", code)
+            except PCloudError as exc:
+                log.warning("Création du lien de partage différée : %s", exc)
+            self.db.commit()
+            self.flush(force=True)
+        elif not self.db.get_meta("pcloud_publink_code"):
+            try:
+                code = self.pc.get_or_create_folder_publink(self.albums_root)
+                self.db.set_meta("pcloud_publink_code", code)
+                self.db.commit()
+            except PCloudError as exc:
+                log.warning("Lien de partage indisponible : %s", exc)
+
+    # ------------------------------------------------------------------ Phase 1 : Scan & Analyse
     def scan_phase(self) -> bool:
-        """Analyse les photos non encore traitées. Renvoie False si le temps est écoulé."""
-        analysis: dict = self.state["analysis"]
-        stats = self.state.setdefault("stats", {})
-        use_clip = bool(self.cfg["filters"].get("use_clip"))
-        total_images = 0
+        assert self.db is not None
+        self.db.set_meta("phase", "scan")
+        already_done = self.db.analyzed_fileids()
 
-        def remember(key: str, entry: FileEntry, reason: str) -> None:
-            analysis[key] = {"path": entry.path, "name": entry.name, "size": entry.size,
-                             "hash": entry.hash, "reasons": [reason]}
-            stats[reason] = stats.get(reason, 0) + 1
-
+        # Recensement rapide de toutes les images sources
+        entries: list[FileEntry] = []
         for folder in self.cfg["source_folders"]:
             for entry in self.pc.walk_files(folder):
-                if not entry.is_image:
-                    continue
-                total_images += 1
-                stats["total_images"] = total_images
-                key = str(entry.fileid)
-                if key in analysis:
-                    continue
-                ext = entry.name.lower().rsplit(".", 1)[-1]
-                if ext in RAW_EXTS:
-                    remember(key, entry, "raw_non_supporte")
-                    self._maybe_flush()
-                    continue
-                if entry.size > 80_000_000:
-                    remember(key, entry, "fichier_trop_gros")
-                    self._maybe_flush()
-                    continue
+                if entry.is_image:
+                    entries.append(entry)
 
-                try:
-                    data = self.pc.read_bytes(entry.fileid)
-                except Exception as exc:  # réseau
-                    log.warning("Téléchargement impossible %s : %s", entry.path, exc)
-                    continue
+        total_images = len(entries)
+        self.db.set_meta("total_source_images", str(total_images))
+        self.db.commit()
+        log.info("Recensement source : %d image(s) trouvée(s), %d déjà analysée(s)", total_images, len(already_done))
 
-                facts = vision.analyze(data, entry.name)
-                if facts is None:
-                    remember(key, entry, "illisible")
-                    self._maybe_flush()
-                    continue
+        for entry in entries:
+            if entry.fileid in already_done:
+                continue
 
-                reasons = vision.reject_reasons(facts, entry.name, self.cfg["filters"])
-                record = {
-                    "path": entry.path,
-                    "name": entry.name,
-                    "size": entry.size,
-                    "hash": entry.hash,
-                    "facts": facts.as_dict(),
-                    "reasons": reasons,
-                    **self._resolve(entry, facts),
-                }
-                if use_clip:
-                    from .clip_score import aesthetic_score
+            record = self._analyze_entry(entry)
+            self.db.upsert_photo_scan(record)
+            already_done.add(entry.fileid)
+            self._dirty_count += 1
+            self.flush(force=False)
 
-                    record["clip"] = aesthetic_score(data)
-                analysis[key] = record
-                for reason in reasons:
-                    stats[reason] = stats.get(reason, 0) + 1
-                self._maybe_flush()
+            if self._time_left() < 180.0:
+                log.info("Budget temps atteint pendant le scan (%d/%d). Reprise automatique au prochain run.", len(already_done), total_images)
+                self.flush(force=True)
+                return False
 
-                if self._time_left() < 120:
-                    log.info("Budget de temps atteint pendant le scan (%d analysées)", len(analysis))
-                    self.flush(force=True)
-                    return False
-
-        log.info("Scan terminé : %d photos au total, %d analysées", total_images, len(analysis))
-        self.state["phase"] = "select"
+        log.info("Phase scan terminée : %d/%d image(s) analysée(s)", len(already_done), total_images)
+        self.db.set_meta("phase", "select")
         self.flush(force=True)
         return True
 
-    # --------------------------------------------------------------- phase 2 : sélection
+    def _analyze_entry(self, entry: FileEntry) -> dict[str, Any]:
+        base = {
+            "fileid": entry.fileid,
+            "path": entry.path,
+            "name": entry.name,
+            "size": entry.size,
+            "hash": entry.hash,
+            "width": entry.width,
+            "height": entry.height,
+            "pcloud_created": entry.created,
+            "taken_at": None,
+            "taken_source": "unknown",
+            "taken_precision": "unknown",
+            "gps_lat": None,
+            "gps_lon": None,
+            "camera": None,
+            "phash": None,
+            "sharpness": None,
+            "brightness": None,
+            "clipped_ratio": None,
+            "megapixels": None,
+            "is_screenshot": 0,
+            "is_document": 0,
+            "quality_score": 0.0,
+            "tech_reject": None,
+            "country_code": None,
+            "country_name": None,
+            "city_name": None,
+            "step_name": None,
+            "trip_name": None,
+            "loc_source": "unknown",
+            "loc_confidence": "low",
+            "loc_lat": None,
+            "loc_lon": None,
+        }
+
+        if entry.is_raw:
+            base["tech_reject"] = "raw_non_supporte"
+            return base
+        if entry.size > 80_000_000:
+            base["tech_reject"] = "fichier_trop_gros"
+            return base
+
+        try:
+            raw_bytes = self.pc.read_bytes(entry.fileid)
+            info = analyze_image_bytes(raw_bytes, entry.name, entry.created, self.cfg["filters"])
+        except Exception as exc:
+            log.debug("Image illisible %s : %s", entry.path, exc)
+            base["tech_reject"] = "illisible"
+            return base
+
+        loc = resolve_photo_location(
+            source_path=entry.path,
+            taken_at=info.taken_at,
+            taken_source=info.taken_source,
+            gps_lat=info.gps_lat,
+            gps_lon=info.gps_lon,
+            timeline=self.timeline,
+            cfg=self.cfg,
+            geo=self.geo,
+        )
+
+        base.update({
+            "width": info.width,
+            "height": info.height,
+            "taken_at": info.taken_at,
+            "taken_source": info.taken_source,
+            "taken_precision": info.taken_precision,
+            "gps_lat": info.gps_lat,
+            "gps_lon": info.gps_lon,
+            "camera": info.camera,
+            "phash": info.phash,
+            "sharpness": info.sharpness,
+            "brightness": info.brightness,
+            "clipped_ratio": info.clipped_ratio,
+            "megapixels": info.megapixels,
+            "is_screenshot": 1 if info.is_screenshot else 0,
+            "is_document": 1 if info.is_document else 0,
+            "quality_score": info.quality_score,
+            "tech_reject": info.tech_reject,
+            "country_code": loc.country_code,
+            "country_name": loc.country_name,
+            "city_name": loc.city_name,
+            "step_name": loc.step_name,
+            "trip_name": loc.trip_name,
+            "loc_source": loc.source,
+            "loc_confidence": loc.confidence,
+            "loc_lat": loc.lat,
+            "loc_lon": loc.lon,
+        })
+        return base
+
+    # ------------------------------------------------------------------ Phase 2 : Sélection & Dédoublonnage
     def select_phase(self) -> None:
-        analysis: dict = self.state["analysis"]
-        kept: dict[str, dict] = {}
-        stats = self.state.setdefault("stats", {})
-        cfg_filters = self.cfg["filters"]
+        assert self.db is not None
+        self.db.set_meta("phase", "select")
+        self.db.reset_selection()
 
-        # 1) élimination des photos techniquement inacceptables
-        candidates: list[tuple[str, dict]] = []
-        for key, rec in sorted(analysis.items(), key=lambda kv: kv[1].get("path", "")):
-            if rec.get("reasons"):
-                continue
-            candidates.append((key, rec))
+        all_rows = self.db.all_photos()
+        candidates = [r for r in all_rows if r["tech_reject"] is None]
+        log.info("Phase sélection : %d candidate(s) saine(s) sur %d photo(s)", len(candidates), len(all_rows))
 
-        # 2) doublons exacts (même hash de contenu pCloud)
-        by_hash: dict[int, list[tuple[str, dict]]] = {}
-        for key, rec in candidates:
-            by_hash.setdefault(rec["hash"], []).append((key, rec))
-        deduped: list[tuple[str, dict]] = []
-        for group in by_hash.values():
-            if len(group) == 1:
-                deduped.append(group[0])
-                continue
-            group.sort(key=lambda kv: (-kv[1]["facts"]["quality"], kv[1]["path"]))
-            deduped.append(group[0])
-            for _key, _rec in group[1:]:
-                stats["doublon_exact"] = stats.get("doublon_exact", 0) + 1
-        deduped.sort(key=lambda kv: kv[1].get("taken_at") or "")
-
-        # 3) rafales / quasi-doublons visuels (même appareil, quelques secondes d'écart)
-        if cfg_filters.get("detect_bursts", True):
-            window = float(cfg_filters.get("burst_window_seconds", 4))
-            max_distance = int(cfg_filters.get("burst_hash_distance", 12))
-            last_kept: tuple[str, dict] | None = None
-            for key, rec in deduped:
-                if last_kept is not None:
-                    prev = last_kept[1]
-                    same_camera = prev.get("facts", {}).get("camera") == rec["facts"]["camera"]
-                    close_in_time = self._seconds_between(prev.get("taken_at"), rec.get("taken_at")) <= window
-                    similar = vision.hamming(prev["facts"]["dhash"], rec["facts"]["dhash"]) <= max_distance
-                    if same_camera and close_in_time and similar:
-                        stats["rafale"] = stats.get("rafale", 0) + 1
-                        if rec["facts"]["quality"] > prev["facts"]["quality"]:
-                            kept.pop(last_kept[0], None)
-                            kept[key] = rec
-                            last_kept = (key, rec)
-                        continue
-                kept[key] = rec
-                last_kept = (key, rec)
-        else:
-            for key, rec in deduped:
-                kept[key] = rec
-
-        # 4) limite éventuelle "Top N par pays"
-        top_n = int(self.cfg["albums"].get("top_per_country", 0))
-        if top_n > 0:
-            by_country: dict[str, list[tuple[str, dict]]] = {}
-            for key, rec in kept.items():
-                by_country.setdefault(rec["country"], []).append((key, rec))
-            for country, group in by_country.items():
-                if len(group) <= top_n:
-                    continue
-                group.sort(key=lambda kv: -kv[1]["facts"]["quality"])
-                for key, _rec in group[top_n:]:
-                    kept.pop(key, None)
-                    stats["hors_top_n"] = stats.get("hors_top_n", 0) + 1
-
-        self.state["kept"] = kept
-        self.state["stats"]["kept"] = len(kept)
-        log.info("Sélection : %d photo(s) retenue(s) sur %d analysée(s)", len(kept), len(analysis))
-        self.state["phase"] = "copy"
-        self.flush(force=True)
-
-    @staticmethod
-    def _seconds_between(first: str | None, second: str | None) -> float:
-        if not first or not second:
-            return 1e9
-        try:
-            a = datetime.fromisoformat(first)
-            b = datetime.fromisoformat(second)
-        except ValueError:
-            return 1e9
-        return abs((b - a).total_seconds())
-
-    # --------------------------------------------------------------- phase 3 : albums
-    def _album_index(self) -> dict[str, dict[int, set[str]]]:
-        """Index {chemin du dossier -> {hash de contenu -> {noms de fichiers}}}.
-
-        On indexe par dossier ETALON : une photo présente dans un mauvais pays
-        ne doit pas être considérée comme correctement classée.
-        """
-        index: dict[str, dict[int, set[str]]] = {}
-        for entry in self.pc.walk_files(self.albums_root):
-            parent = entry.path.rsplit("/", 1)[0] if "/" in entry.path else "/"
-            index.setdefault(parent, {}).setdefault(entry.hash, set()).add(entry.name)
-        return index
-
-    @staticmethod
-    def _target_name(rec: dict, index: int, used: set[str]) -> str:
-        """Nom chronologique unique (anti-collision) pour une copie d'album."""
-        stamp = (rec.get("taken_at") or "")[:10] or "0000-00-00"
-        suffix = Path(rec.get("name", "photo.jpg")).suffix.lower()
-        candidate = f"{stamp}_{index:04d}{suffix}"
-        counter = 1
-        while candidate in used:
-            candidate = f"{stamp}_{index:04d}_{counter}{suffix}"
-            counter += 1
-        used.add(candidate)
-        return candidate
-
-    def _copy_one(self, key: str, rec: dict, folder_id: int,
-                  index: int, used: set[str]) -> bool:
-        """Copie une photo dans un album. Renvoie True si la copie est réussie."""
-        target = self._target_name(rec, index, used)
-        try:
-            result = self.pc.call("copyfile", fileid=int(key), tofolderid=folder_id)
-        except PCloudError as exc:
-            log.warning("Copie impossible %s : %s", rec.get("path"), exc)
-            return False
-        new_id = result.get("metadata", {}).get("fileid")
-        if new_id and self.cfg["albums"].get("rename_chronologically", True):
-            try:
-                self.pc.rename_file(int(new_id), target)
-            except PCloudError as exc:
-                log.warning("Renommage impossible (%s) pour %s", exc, target)
-        return True
-
-    def copy_phase(self) -> bool:
-        kept: dict = self.state["kept"]
-        copied: dict = self.state["copied"]
-
-        grouped: dict[tuple[str, str], list[tuple[str, dict]]] = {}
-        for key, rec in kept.items():
-            grouped.setdefault((rec["country"], rec["step"]), []).append((key, rec))
-
-        index_by_key: dict[str, int] = {}
-        for group in grouped.values():
-            group.sort(key=lambda kv: kv[1].get("taken_at") or "")
-            for position, (key, _rec) in enumerate(group, start=1):
-                index_by_key[key] = position
-
-        # Index unique du contenu réellement présent dans les albums (construit UNE fois :
-        # reconstruire l'index à chaque photo coûterait 29 868 parcours pCloud).
-        present = self._album_index()
-
-        # dossier de destination déjà résolu -> (chemin réel, folderid)
-        folder_cache: dict[str, tuple[str, int]] = {}
-        used_names: dict[str, set[str]] = {}
-
-        for (country, step), group in sorted(grouped.items()):
-            group.sort(key=lambda kv: kv[1].get("taken_at") or "")
-            folder = f"{self.albums_root}/{sanitize_folder(country)}/{sanitize_folder(step)}"
-            if self.cfg["albums"].get("copy", True):
-                try:
-                    real_path, folder_id = self.pc.ensure_folder(folder)
-                except PCloudError as exc:
-                    log.warning("Création du dossier %s impossible : %s", folder, exc)
-                    continue
-                folder_cache[folder] = (real_path, folder_id)
-                used_names[folder] = {f.name for f in self.pc.walk_files(real_path)}
-            else:
-                real_path, folder_id = folder, 0
-            folder_present = present.setdefault(real_path, {})
-            for index, (key, rec) in enumerate(group, start=1):
-                if self._time_left() < 60:
-                    log.info("Budget de temps atteint pendant la création des albums "
-                             "(%d copiées)", len(copied))
-                    self.flush(force=True)
-                    return False
-                if not self.cfg["albums"].get("copy", True):
-                    copied[key] = {"folder": folder, "simulated": True}
-                    continue
-                if key in copied:
-                    # déjà copiée selon l'état : on ne recopie que si la copie
-                    # n'est PLUS réellement présente dans le dossier d/album visé
-                    # (dossier supprimé, déplacé ou mal classé entre-temps).
-                    # Contrôle par empreinte de contenu.
-                    if rec.get("hash") and rec["hash"] in folder_present:
-                        continue
-                    log.info("Copie déclarée mais absente de %s, on recopie : %s",
-                             real_path, rec.get("path"))
-                    copied.pop(key, None)
-                ok = self._copy_one(key, rec, folder_id, index,
-                                    used_names.setdefault(folder, set()))
-                if ok:
-                    copied[key] = {"folder": folder, "order": index}
-                    if rec.get("hash"):
-                        folder_present.setdefault(rec["hash"], set())
-                    self._maybe_flush()
+        # 1. Doublons exacts (même hash pCloud -> garder la meilleure)
+        if self.cfg["filters"].get("dedup_exact", True):
+            by_hash: dict[int, list[Any]] = {}
+            for r in candidates:
+                by_hash.setdefault(int(r["hash"]), []).append(r)
+            after_exact: list[Any] = []
+            for group in by_hash.values():
+                if len(group) == 1:
+                    after_exact.append(group[0])
                 else:
-                    # on n'inscrit PAS la clé dans `copied` : elle sera retentée
-                    copied.pop(key, None)
+                    group.sort(key=_quality_rank_key, reverse=True)
+                    after_exact.append(group[0])
+                    for dup in group[1:]:
+                        self.db.mark_select_reject(int(dup["fileid"]), "doublon_exact")
+            candidates = after_exact
 
-        # ---------------------------------------------------------- vérification réelle
-        present = self._album_index()
-        missing: list[str] = []
-        for key, rec in kept.items():
-            digest = rec.get("hash")
-            if not digest:
-                continue
-            wanted = f"{self.albums_root}/{sanitize_folder(rec.get('country', 'Inconnu'))}/{sanitize_folder(rec.get('step', 'Sans_date'))}"
-            real_path = folder_cache.get(wanted, (wanted, 0))[0]
-            if digest not in present.get(real_path, {}):
-                missing.append(key)
-        if missing:
-            log.error("%d photo(s) retenue(s) absente(s) des albums après copie", len(missing))
-            self.state["phase"] = "copy"
-            self.flush(force=True)
-            return False
+        # 2. Quasi-doublons & rafales via imagehash pHash
+        if self.cfg["filters"].get("dedup_near", True):
+            burst_win = float(self.cfg["filters"]["burst_window_seconds"])
+            burst_dist = int(self.cfg["filters"]["burst_hash_distance"])
+            near_dist = int(self.cfg["filters"]["near_dup_hash_distance"])
 
-        log.info("Albums terminés et vérifiés : %d photo(s) copiée(s), 0 absente(s)",
-                 len(copied))
-        self.state["phase"] = "done"
+            # Regroupement par (pays, journée) pour que la comparaison reste rapide et précise
+            by_bucket: dict[tuple[str, str], list[Any]] = {}
+            for r in candidates:
+                day = (r["taken_at"] or "")[:10] if r["taken_source"] in ("exif", "filename") else "nodate"
+                bucket = (r["country_name"] or "_A_verifier", day)
+                by_bucket.setdefault(bucket, []).append(r)
+
+            survivors: list[Any] = []
+            for group in by_bucket.values():
+                # Tri chronologique pour détecter facilement les rafales et quasi-doublons
+                parsed = []
+                for r in group:
+                    ph = imagehash.hex_to_hash(r["phash"]) if r["phash"] else None
+                    dt = _safe_parse_iso(r["taken_at"]) if r["taken_source"] in ("exif", "filename") else None
+                    parsed.append((r, ph, dt))
+                parsed.sort(key=lambda x: (x[2] or datetime.max.replace(tzinfo=timezone.utc), int(x[0]["fileid"])))
+
+                # Union-Find sur les photos quasi-identiques / en rafale
+                n = len(parsed)
+                parent = list(range(n))
+
+                def find(i: int) -> int:
+                    while parent[i] != i:
+                        parent[i] = parent[parent[i]]
+                        i = parent[i]
+                    return i
+
+                def union(i: int, j: int) -> None:
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+
+                for i in range(n):
+                    _, ph_i, dt_i = parsed[i]
+                    if ph_i is None:
+                        continue
+                    # Comparaison sur une fenêtre locale (max 40 voisins dans la même journée)
+                    for j in range(i + 1, min(n, i + 41)):
+                        _, ph_j, dt_j = parsed[j]
+                        if ph_j is None:
+                            continue
+                        dist = ph_i - ph_j
+                        is_burst = (
+                            dt_i is not None
+                            and dt_j is not None
+                            and abs((dt_j - dt_i).total_seconds()) <= burst_win
+                            and dist <= burst_dist
+                        )
+                        is_near_dup = dist <= near_dist
+                        if is_burst or is_near_dup:
+                            union(i, j)
+
+                clusters: dict[int, list[Any]] = {}
+                for idx in range(n):
+                    clusters.setdefault(find(idx), []).append(parsed[idx][0])
+
+                for cluster in clusters.values():
+                    if len(cluster) == 1:
+                        survivors.append(cluster[0])
+                    else:
+                        cluster.sort(key=_quality_rank_key, reverse=True)
+                        survivors.append(cluster[0])
+                        for dropped in cluster[1:]:
+                            self.db.mark_select_reject(int(dropped["fileid"]), "rafale_ou_doublon_visuel")
+            candidates = survivors
+
+        # 3. Calcul des chemins cibles propres + nommage chronologique anti-collision
+        by_dir: dict[str, list[Any]] = {}
+        for r in candidates:
+            rel_dir = build_album_rel_dir(
+                r["country_name"],
+                r["city_name"],
+                r["step_name"],
+                r["taken_at"],
+                r["taken_source"],
+            )
+            by_dir.setdefault(rel_dir, []).append(r)
+
+        rename_chrono = bool(self.cfg["albums"].get("rename_chronologically", True))
+        for rel_dir, items in by_dir.items():
+            items.sort(key=lambda r: (r["taken_at"] or "9999", int(r["fileid"])))
+            used_names: set[str] = set()
+            for idx, r in enumerate(items, start=1):
+                ext = Path(r["name"]).suffix.lower() or ".jpg"
+                if rename_chrono:
+                    taken = r["taken_at"] or ""
+                    if len(taken) >= 19 and r["taken_source"] in ("exif", "filename"):
+                        stamp = taken[:19].replace("-", "").replace("T", "_").replace(":", "")
+                        stamp = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}_{stamp[9:15]}"
+                    elif len(taken) >= 10 and r["taken_source"] in ("exif", "filename"):
+                        stamp = taken[:10]
+                    else:
+                        stamp = "sans-date"
+                    cand_name = f"{stamp}_{idx:04d}{ext}"
+                else:
+                    cand_name = r["name"]
+
+                counter = 1
+                final_name = cand_name
+                while final_name.lower() in used_names:
+                    stem = Path(cand_name).stem
+                    final_name = f"{stem}_{counter}{ext}"
+                    counter += 1
+                used_names.add(final_name.lower())
+                self.db.mark_kept(int(r["fileid"]), rel_dir, final_name)
+
+        log.info("Phase sélection terminée : %d photo(s) retenue(s) dans %d dossier(s)", len(candidates), len(by_dir))
+        self.db.set_meta("phase", "copy")
         self.flush(force=True)
+
+    # ------------------------------------------------------------------ Phase 3 : Copie non destructive
+    def copy_phase(self) -> bool:
+        assert self.db is not None
+        if not self.cfg["albums"].get("copy", True):
+            log.info("Mode simulation (albums.copy=false) : aucune copie effectuée.")
+            self.db.set_meta("phase", "done")
+            self.flush(force=True)
+            return True
+
+        self.db.set_meta("phase", "copy")
+        # S'assurer qu'un lien de partage existe sur Albums_V2 pour que la page web charge les vignettes
+        if not self.db.get_meta("pcloud_publink_code"):
+            try:
+                code = self.pc.get_or_create_folder_publink(self.albums_root)
+                self.db.set_meta("pcloud_publink_code", code)
+            except PCloudError as exc:
+                log.warning("Lien public Albums_V2 impossible pour l'instant : %s", exc)
+
+        pending = self.db.pending_copies()
+        log.info("Phase copie : %d photo(s) restant à copier vers %s", len(pending), self.albums_root)
+
+        for r in pending:
+            fileid = int(r["fileid"])
+            rel_dir = str(r["album_rel_dir"])
+            target_name = str(r["target_name"])
+            full_dir = f"{self.albums_root.rstrip('/')}/{rel_dir}"
+
+            try:
+                _, folder_id = self.pc.ensure_folder(full_dir)
+                dest = self.pc.copy_file_to(fileid, folder_id, target_name)
+                self.db.mark_copied(
+                    fileid=fileid,
+                    dest_fileid=dest["fileid"],
+                    dest_name=dest["name"],
+                    dest_hash=dest["hash"],
+                    dest_size=dest["size"],
+                )
+            except Exception as exc:
+                log.warning("Échec copie fileid=%d -> %s/%s : %s", fileid, rel_dir, target_name, exc)
+                self.db.mark_copy_failed(fileid, str(exc))
+
+            self._dirty_count += 1
+            self.flush(force=False)
+
+            if self._time_left() < 180.0:
+                log.info("Budget temps atteint pendant la copie. Reprise automatique au prochain run.")
+                self.flush(force=True)
+                return False
+
+        self.db.set_meta("phase", "done")
+        self.flush(force=True)
+        log.info("Tri V3 terminé avec succès !")
         return True
 
-    # --------------------------------------------------------------- rapports
-    def _summary(self) -> dict:
-        analysis = self.state["analysis"]
-        total = max(int(self.state.get("stats", {}).get("total_images", 0)), len(analysis), 1)
-        countries: dict[str, dict] = {}
-        for rec in self.state["kept"].values():
-            entry = countries.setdefault(rec["country"], {"name": rec["country"], "kept": 0, "steps": {}})
-            entry["kept"] += 1
-            entry["steps"][rec["step"]] = entry["steps"].get(rec["step"], 0) + 1
-        return {
-            "updated": _now().isoformat(timespec="seconds"),
-            "phase": self.state.get("phase"),
-            "progress": round(min(1.0, len(analysis) / total), 3),
-            "totals": {
-                "images": total,
-                "analysed": len(analysis),
-                "kept": len(self.state["kept"]),
-                "copied": len(self.state["copied"]),
-            },
-            "reasons": self.state.get("stats", {}),
-            "countries": sorted(countries.values(), key=lambda c: -c["kept"]),
-        }
-
-    def write_dashboard(self) -> None:
-        payload = self._summary()
-        (self.out_dir / "data.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    def write_report(self) -> None:
-        report = {
-            "summary": self._summary(),
-            "albums_root": self.albums_root,
-            "photo_par_pays": {
-                country["name"]: sorted(country["steps"].items(), key=lambda kv: -kv[1])
-                for country in self._summary()["countries"]
-            },
-        }
-        (self.out_dir / "report.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        try:
-            self.pc.upload_bytes(
-                json.dumps(report, ensure_ascii=False).encode("utf-8"),
-                self.work_dir, "report.json")
-        except PCloudError:
-            pass
-
-    # --------------------------------------------------------------- orchestration
+    # ------------------------------------------------------------------ Exécution globale
     def run(self) -> None:
-        self.pc.create_folder(self.albums_root)
-        self.pc.create_folder(self.work_dir)
-        self.load_state()
-        if self.state.get("phase") == "done":
-            # Le travail est « terminé » selon l'état, mais l'état peut être
-            # devenu faux (dossier album supprimé à la main, corbeille pCloud,
-            # déplacement de fichiers...). On contrôle donc la présence RÉELLE
-            # avant de conclure : c'est le contrôle qui manquait.
-            log.info("État « terminé » : on contrôle la présence réelle dans les albums.")
-            self.load_timeline()
-            if self.copy_phase():
-                log.info("Albums vérifiés : rien à refaire.")
-            else:
-                log.warning("Des photos manquent : le robot les recopie au prochain tour.")
-            self.write_dashboard()
-            return
-        self.load_timeline()
+        db = self.load_or_init_state()
+        try:
+            self.ensure_clean_albums_root()
+            self.load_polarsteps()
 
-        if self.state.get("phase") == "scan":
-            if not self.scan_phase():
+            phase = db.get_meta("phase", "scan")
+            if phase == "scan":
+                if not self.scan_phase():
+                    return
+                phase = db.get_meta("phase")
+
+            if phase == "select":
+                self.select_phase()
+                phase = db.get_meta("phase")
+
+            if phase == "copy":
+                self.copy_phase()
                 return
-        if self.state.get("phase") == "select":
-            self.select_phase()
-        if self.state.get("phase") == "copy":
-            if not self.copy_phase():
-                return
-        self.state["phase"] = "done"
-        self.flush(force=True)
-        log.info("Traitement complet terminé.")
+
+            if phase == "done":
+                # Met simplement à jour l'export web (ex. si le mot de passe WEB_PASSWORD a changé)
+                self.flush(force=True)
+                log.info("Albums déjà à jour (phase=done).")
+        except Exception as exc:
+            log.exception("Erreur fatale dans le pipeline V3 : %s", exc)
+            db.set_meta("last_error", f"{type(exc).__name__}: {exc}")
+            try:
+                self.flush(force=True)
+            except Exception:
+                pass
+            raise

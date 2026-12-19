@@ -1,16 +1,14 @@
 name: robot-albums-photos
 
-# Le robot tourne tout seul dans le cloud GitHub : votre Mac peut rester éteint.
-# Il reprend automatiquement là où il s'est arrêté grâce à l'état sauvegardé
-# dans votre pCloud (dossier de travail _bot).
+# Robot V3 propre : tourne 100 % dans GitHub Actions (Mac éteint).
+# Reprend automatiquement où il s'est arrêté grâce à SQLite dans pCloud.
 on:
   schedule:
-    # 4 exécutions par jour (heure UTC). Chaque exécution travaille jusqu'à ~5 h.
     - cron: "0 0,6,12,18 * * *"
-  workflow_dispatch: {}   # permet aussi un lancement manuel depuis l'onglet Actions
+  workflow_dispatch: {}
 
 permissions:
-  contents: write         # nécessaire pour publier dashboard/data.json
+  contents: write
 
 concurrency:
   group: robot-albums-photos
@@ -19,7 +17,7 @@ concurrency:
 jobs:
   tri:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
 
@@ -33,46 +31,47 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # Le robot travaille en arrière-plan pendant qu'un petit guetteur publie
-      # dashboard/data.json sur GitHub toutes les 10 minutes : le site de suivi
-      # (Hugging Face) se met donc à jour en direct.
-      - name: Lancer le robot (publication du suivi en continu)
+      - name: Lancer les tests rapides de sécurité
+        run: |
+          python -m unittest discover -s tests -p "test_*.py"
+
+      - name: Exécuter le tri V3 et publier le suivi en continu
         env:
           PCLOUD_TOKEN: ${{ secrets.PCLOUD_TOKEN }}
           PCLOUD_HOST: ${{ vars.PCLOUD_HOST }}
+          WEB_PASSWORD: ${{ secrets.WEB_PASSWORD }}
           CONFIG_PATH: config.yaml
-          OUT_DIR: dashboard
+          DOCS_DIR: docs
+          DASHBOARD_DIR: dashboard
         run: |
+          set -euo pipefail
           git config user.name "robot-albums"
           git config user.email "robot-albums@users.noreply.github.com"
+
           publier() {
-            git add -f dashboard/data.json dashboard/report.json 2>/dev/null || true
+            git add -f docs/status.json dashboard/data.json 2>/dev/null || true
+            [ -f docs/vault.enc.json ] && git add -f docs/vault.enc.json || true
+            [ -f dashboard/vault.enc.json ] && git add -f dashboard/vault.enc.json || true
             if git diff --staged --quiet; then
               return 0
             fi
-            git commit -m "maj progression albums [skip ci]" >/dev/null 2>&1 || true
+            git commit -m "maj suivi et carnet V3 [skip ci]" >/dev/null 2>&1 || true
             git pull --rebase --autostash >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true
             git push >/dev/null 2>&1 || true
           }
-          python -m src.main run_v2 &
+
+          python -m src.cli run &
           BOT=$!
+
           while kill -0 "$BOT" 2>/dev/null; do
             sleep 600
             publier
           done
-          wait "$BOT" || true
-          publier
 
-      - name: Publication finale du suivi
-        if: always()
-        run: |
-          git config user.name "robot-albums"
-          git config user.email "robot-albums@users.noreply.github.com"
-          git add -f dashboard/data.json dashboard/report.json 2>/dev/null || true
-          if git diff --staged --quiet; then
-            echo "Aucun changement à publier."
-          else
-            git commit -m "maj progression albums [skip ci]"
-            git pull --rebase --autostash || true
-            git push || true
-          fi
+          set +e
+          wait "$BOT"
+          BOT_RC=$?
+          set -e
+
+          publier
+          exit "$BOT_RC"

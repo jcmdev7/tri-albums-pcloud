@@ -1,5 +1,0 @@
-# Dépendances optionnelles : activent le score esthétique par IA visuelle (CLIP).
-# À installer uniquement si config.yaml -> filters.use_clip est mis à true.
-# Attention : téléchargement du modèle (~600 Mo) au premier lancement.
-transformers>=4.40
-torch>=2.2
