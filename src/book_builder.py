@@ -37,7 +37,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdf_canvas
 
 from .db import StateDB
-from .geo import GeoEngine, get_geo_engine, haversine_km
+from .geo import GeoEngine, get_geo_engine, haversine_km, normalize_text
 from .pcloud import PCloudClient, PCloudError
 from .resolver import sanitize_folder_segment
 
@@ -661,14 +661,23 @@ def build_books_for_countries(
         raise RuntimeError("Aucun lien public Albums_V2 disponible pour télécharger les images du livre.")
 
     all_copied = [dict(r) for r in db.copied_photos()]
+    wanted_norm = normalize_text(only_country) if (only_country and only_country.strip()) else ""
     by_country: dict[str, list[dict[str, Any]]] = {}
+    available_countries: set[str] = set()
     for r in all_copied:
         cname = r.get("country_name")
         if not cname or cname == "_A_verifier":
             continue
-        if only_country and cname.casefold() != only_country.strip().casefold():
+        available_countries.add(str(cname))
+        if wanted_norm and normalize_text(str(cname)) != wanted_norm:
             continue
         by_country.setdefault(str(cname), []).append(r)
+
+    if not by_country:
+        avail_str = ", ".join(sorted(available_countries)) or "(aucun pays copié)"
+        raise ValueError(
+            f"Aucun pays correspondant à '{only_country}'. Pays disponibles : {avail_str}"
+        )
 
     results: list[dict[str, Any]] = []
     for cname, crows in sorted(by_country.items(), key=lambda x: -len(x[1])):

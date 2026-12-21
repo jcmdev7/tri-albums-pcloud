@@ -599,7 +599,7 @@ class TestBookBuilderPro(unittest.TestCase):
                     pc=pc,
                     pcloud_host="https://eapi.pcloud.com",
                     target_per_country=10,
-                    only_country="Japon",
+                    only_country="  japon ",
                     image_fetcher=lambda rows_in, out_dir: {int(r["fileid"]): img_files[int(r["fileid"])] for r in rows_in},
                 )
                 self.assertEqual(len(res), 1)
