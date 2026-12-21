@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "updated": "2026-12-21T10:50:51.280625+00:00",
+  "updated": "2026-12-21T11:21:45.799739+00:00",
   "phase": "done",
   "progress": 1.0,
   "totals": {
@@ -26,10 +26,10 @@
   "countries": [
     {
       "name": "Japon",
-      "kept": 8658,
-      "copied": 8658,
+      "kept": 9593,
+      "copied": 9593,
       "steps": {
-        "Autres": 1366,
+        "Autres": 2301,
         "Tokyo": 878,
         "Kyoto": 854,
         "Osaka": 605,
@@ -241,14 +241,6 @@
       }
     },
     {
-      "name": "A_verifier",
-      "kept": 1450,
-      "copied": 1450,
-      "steps": {
-        "Autres": 1450
-      }
-    },
-    {
       "name": "Laos",
       "kept": 1406,
       "copied": 1406,
@@ -299,6 +291,14 @@
       }
     },
     {
+      "name": "A_verifier",
+      "kept": 515,
+      "copied": 515,
+      "steps": {
+        "Autres": 515
+      }
+    },
+    {
       "name": "Singapour",
       "kept": 404,
       "copied": 404,
@@ -328,11 +328,11 @@
     }
   ],
   "diagnostic_a_verifier": {
-    "before_count": 1488,
-    "recovered_total": 38,
-    "remaining_count": 1450,
+    "before_count": 1450,
+    "recovered_total": 935,
+    "remaining_count": 515,
     "recovered_by_method": {
-      "folder_hint": 38
+      "visual_clip_session": 935
     },
     "top_remaining_folders": [
       {
@@ -342,7 +342,51 @@
         "cameras": "SONY DSC-RX10M4 (1450)",
         "reason": "Sans GPS · Dates hors Polarsteps ou horloge décalée (2017-01-18 -> 2017-01-20)"
       }
-    ]
+    ],
+    "visual_clip": {
+      "orphans_before": 1450,
+      "recovered": 935,
+      "remaining": 515,
+      "global_offset_days": null,
+      "sessions": [
+        {
+          "session": 1,
+          "count": 618,
+          "raw_span": "2017-01-18T13:17 -> 2017-01-18T15:46",
+          "assigned_country": "Japon",
+          "assigned_place": null,
+          "source": "visual_clip_session",
+          "note": "Japon (73% votes, 18 matchs forts, sim moy 0.85)"
+        },
+        {
+          "session": 2,
+          "count": 317,
+          "raw_span": "2017-01-18T18:00 -> 2017-01-18T19:26",
+          "assigned_country": "Japon",
+          "assigned_place": null,
+          "source": "visual_clip_session",
+          "note": "Japon (71% votes, 19 matchs forts, sim moy 0.87)"
+        },
+        {
+          "session": 3,
+          "count": 255,
+          "raw_span": "2017-01-19T13:02 -> 2017-01-19T18:56",
+          "assigned_country": null,
+          "assigned_place": null,
+          "source": null,
+          "note": "piste Nouvelle-Zélande non confirmée (50% votes, 10 matchs, sim 0.83)"
+        },
+        {
+          "session": 4,
+          "count": 260,
+          "raw_span": "2017-01-20T12:09 -> 2017-01-20T15:22",
+          "assigned_country": null,
+          "assigned_place": null,
+          "source": null,
+          "note": "piste Japon non confirmée (58% votes, 14 matchs, sim 0.83)"
+        }
+      ]
+    }
   },
   "vault_ready": true,
   "last_error": null
