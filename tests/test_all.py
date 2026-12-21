@@ -438,6 +438,98 @@ class TestReclassifyIntelligence(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_rx10_visual_clip_session_and_clock_offset(self):
+        from src.rx10_visual import solve_orphans_visually
+        cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+
+        trip_json = json.dumps({
+            "id": 300,
+            "name": "Japon 2023",
+            "all_steps": [{
+                "id": 30,
+                "display_name": "Kyoto",
+                "start_time": 1681257600,  # 2023-04-12
+                "location": {"lat": 35.0116, "lon": 135.7681, "country_code": "JP"},
+            }],
+        }).encode("utf-8")
+        tl = parse_polarsteps_documents([("/polar/jp/trip.json", trip_json)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "rx10.sqlite")
+            try:
+                def ins(fid, path, **kw):
+                    rec = {
+                        "fileid": fid, "path": path, "name": path.rsplit("/", 1)[-1],
+                        "size": 1000, "hash": str(fid * 10), "width": 1200, "height": 900,
+                        "pcloud_created": "", "taken_at": None, "taken_source": "unknown",
+                        "taken_precision": "unknown", "gps_lat": None, "gps_lon": None,
+                        "camera": None, "phash": None, "sharpness": 100.0, "brightness": 120.0,
+                        "clipped_ratio": 0.01, "megapixels": 1.08, "is_screenshot": 0, "is_document": 0,
+                        "quality_score": 80.0, "tech_reject": None,
+                        "country_code": None, "country_name": None, "city_name": None,
+                        "step_name": None, "trip_name": None, "loc_source": "unknown",
+                        "loc_confidence": "low", "loc_lat": None, "loc_lon": None,
+                    }
+                    rec.update(kw)
+                    db.upsert_photo_scan(rec)
+                    db.mark_kept(fid, "_A_verifier/2017-01" if not rec["country_name"] else f"{rec['country_name']}/2023-04 - Kyoto", rec["name"])
+                    db.mark_copied(fid, 2000 + fid, rec["name"], str(fid * 10), 1000)
+
+                # Photos de référence géolocalisées au Japon (2023-04-12) et au Cambodge (2023-03-01)
+                for i in range(1, 5):
+                    ins(i, f"/00 Photos Voyage/Japon/JP_{i}.jpg",
+                        country_code="JP", country_name="Japon", city_name="Kyoto", step_name="Kyoto",
+                        loc_source="exif_gps", gps_lat=35.0116, gps_lon=135.7681,
+                        taken_at=f"2023-04-12T10:0{i}:00+00:00", taken_source="exif", camera="iPhone")
+                for i in range(5, 9):
+                    ins(i, f"/00 Photos Voyage/Cambodge/KH_{i}.jpg",
+                        country_code="KH", country_name="Cambodge", city_name="Siem Reap", step_name="Siem Reap",
+                        loc_source="exif_gps", gps_lat=13.3633, gps_lon=103.8564,
+                        taken_at=f"2023-03-01T10:0{i}:00+00:00", taken_source="exif", camera="iPhone")
+
+                # Session 1 RX10 : 8 photos bloquées en 2017-01-18 qui ressemblent visuellement à Kyoto !
+                for i in range(101, 109):
+                    ins(i, f"/00 Photos Voyage/00 appareil photo/DCIM1/100MSDCF/DSC0{i}.JPG",
+                        taken_at=f"2017-01-18T10:{i - 100:02d}:00+00:00", taken_source="exif", camera="SONY DSC-RX10M4")
+
+                # Session 2 RX10 (5h plus tard) : 4 photos totalement ambiguës (vecteur orthogonal -> doit rester A_verifier si pas d'offset, ou via offset si validé)
+                db.commit()
+
+                # Faux fetcher et faux embedder déterministes (vecteur [1,0,0] = Kyoto, [0,1,0] = Cambodge)
+                def fake_thumbs(rows_to_dl, out_dir):
+                    m = {}
+                    for r in rows_to_dl:
+                        p = out_dir / f"{r['fileid']}.jpg"
+                        p.write_bytes(b"fake")
+                        m[int(r["fileid"])] = p
+                    return m
+
+                def fake_embed(paths):
+                    vecs = []
+                    for p in paths:
+                        fid = int(p.stem)
+                        if fid in range(1, 5) or fid in range(101, 109):
+                            v = np.array([0.98, 0.05, 0.19], dtype=np.float32)
+                        else:
+                            v = np.array([0.05, 0.98, 0.19], dtype=np.float32)
+                        vecs.append(v / np.linalg.norm(v))
+                    return np.vstack(vecs)
+
+                updates, summary, report = solve_orphans_visually(
+                    db, tl, cfg, pcloud_host="https://eapi.pcloud.com", publink_code="TEST",
+                    embedder=fake_embed, thumb_fetcher=fake_thumbs,
+                )
+                self.assertEqual(summary["orphans_before"], 8)
+                self.assertEqual(summary["recovered"], 8)
+                self.assertEqual(summary["remaining"], 0)
+                self.assertIsNotNone(summary["global_offset_days"])
+                for u in updates:
+                    self.assertEqual(u["row"]["country_code"], "JP")
+                    self.assertTrue(u["new_dir"].startswith("Japon/2023-04"))
+                self.assertIn("Session #01", report)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

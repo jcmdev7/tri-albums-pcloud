@@ -25,6 +25,7 @@ from .pcloud import FileEntry, PCloudClient, PCloudError
 from .polarsteps import PolarstepsTimeline, parse_polarsteps_documents
 from .reclassify import analyze_and_reclassify
 from .resolver import build_album_rel_dir, resolve_photo_location
+from .rx10_visual import solve_orphans_visually
 from .web_export import export_web_artifacts, generate_access_code
 
 log = logging.getLogger("pipeline")
@@ -564,25 +565,9 @@ class PhotoSortPipeline:
         return True
 
     # ------------------------------------------------------------------ Phase 4 : Analyse & reclassement rapide de `_A_verifier`
-    def reclassify_phase(self) -> bool:
-        """Analyse les photos `_A_verifier` depuis SQLite et déplace les photos identifiées dans Albums_V2."""
+    def _apply_reclassified_moves(self, updates: list[dict[str, Any]]) -> tuple[int, bool]:
+        """Déplace les copies déjà existantes dans Albums_V2 et met à jour SQLite."""
         assert self.db is not None
-        log.info("Lancement de l'analyse & reclassement rapide de _A_verifier (resolver_version=%d)...", RESOLVER_VERSION)
-        updates, diagnostic, report_text = analyze_and_reclassify(self.db, self.timeline, geo=self.geo)
-        log.info(
-            "Analyse _A_verifier : %d avant -> %d reclassée(s) automatiquement, %d restante(s)",
-            diagnostic["before_count"],
-            diagnostic["recovered_total"],
-            diagnostic["remaining_count"],
-        )
-
-        # Déposer le rapport humain détaillé dans pCloud
-        try:
-            self.pc.upload_bytes(report_text.encode("utf-8"), self.work_dir, DIAGNOSTIC_FILENAME)
-        except PCloudError as exc:
-            log.warning("Impossible d'écrire %s sur pCloud : %s", DIAGNOSTIC_FILENAME, exc)
-
-        # Déplacer uniquement les copies déjà existantes dans Albums_V2 dont le dossier change
         moved_ok = 0
         for item in updates:
             row = item["row"]
@@ -608,14 +593,73 @@ class PhotoSortPipeline:
 
             if self._time_left() < 180.0:
                 log.info("Budget temps atteint pendant le reclassement (%d déplacées). Reprise au prochain run.", moved_ok)
-                self.db.set_meta("diagnostic_a_verifier", json.dumps(diagnostic, ensure_ascii=False))
                 self.flush(force=True)
-                return False
+                return moved_ok, False
+        return moved_ok, True
+
+    def reclassify_phase(self) -> bool:
+        """Analyse les photos `_A_verifier` (métadonnées + CLIP visuel) et déplace les photos identifiées."""
+        assert self.db is not None
+        log.info("Lancement de l'analyse & reclassement rapide de _A_verifier (resolver_version=%d)...", RESOLVER_VERSION)
+        updates, diagnostic, report_text = analyze_and_reclassify(self.db, self.timeline, geo=self.geo)
+        log.info(
+            "Analyse métadonnées _A_verifier : %d avant -> %d reclassée(s), %d restante(s)",
+            diagnostic["before_count"],
+            diagnostic["recovered_total"],
+            diagnostic["remaining_count"],
+        )
+
+        moved_meta, ok_meta = self._apply_reclassified_moves(updates)
+        if not ok_meta:
+            self.db.set_meta("diagnostic_a_verifier", json.dumps(diagnostic, ensure_ascii=False))
+            self.flush(force=True)
+            return False
+
+        # Étape visuelle CLIP si des photos restent dans `_A_verifier` (ex. Sony RX10 sans GPS)
+        publink_code = self.db.get_meta("pcloud_publink_code")
+        if diagnostic["remaining_count"] > 0 and publink_code:
+            try:
+                vis_updates, vis_summary, vis_report = solve_orphans_visually(
+                    self.db,
+                    self.timeline,
+                    self.cfg,
+                    pcloud_host=self.cfg["pcloud"]["host"],
+                    publink_code=publink_code,
+                    geo=self.geo,
+                )
+                moved_vis, ok_vis = self._apply_reclassified_moves(vis_updates)
+                report_text = report_text + "\n" + vis_report
+
+                # Fusionner le bilan visuel dans le diagnostic public
+                rec_map = dict(diagnostic.get("recovered_by_method") or {})
+                for item in vis_updates:
+                    src = item["row"].get("loc_source") or "visual_clip_session"
+                    rec_map[src] = rec_map.get(src, 0) + 1
+                diagnostic["recovered_by_method"] = rec_map
+                diagnostic["recovered_total"] = int(diagnostic["recovered_total"]) + len(vis_updates)
+                diagnostic["remaining_count"] = max(0, int(diagnostic["remaining_count"]) - len(vis_updates))
+                diagnostic["visual_clip"] = vis_summary
+
+                if not ok_vis:
+                    self.db.set_meta("diagnostic_a_verifier", json.dumps(diagnostic, ensure_ascii=False))
+                    self.flush(force=True)
+                    return False
+                log.info("Analyse visuelle CLIP terminée : +%d photo(s) déplacée(s) hors de _A_verifier.", moved_vis)
+            except ImportError:
+                log.info("Module fastembed absent : analyse visuelle CLIP ignorée sur cet environnement.")
+            except Exception as exc:
+                log.warning("Analyse visuelle CLIP non aboutie (%s)", exc)
+
+        # Déposer le rapport humain complet dans pCloud
+        try:
+            self.pc.upload_bytes(report_text.encode("utf-8"), self.work_dir, DIAGNOSTIC_FILENAME)
+        except PCloudError as exc:
+            log.warning("Impossible d'écrire %s sur pCloud : %s", DIAGNOSTIC_FILENAME, exc)
 
         self.db.set_meta("diagnostic_a_verifier", json.dumps(diagnostic, ensure_ascii=False))
         self.db.set_meta("resolver_version", str(RESOLVER_VERSION))
         self.flush(force=True)
-        log.info("Reclassement terminé : %d photo(s) déplacée(s) hors de _A_verifier.", moved_ok)
+        log.info("Reclassement complet terminé (%d photo(s) déplacée(s) par métadonnées).", moved_meta)
         return True
 
     # ------------------------------------------------------------------ Exécution globale
