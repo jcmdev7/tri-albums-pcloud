@@ -613,6 +613,12 @@ function initMap() {
   mapObj.addLayer(clusterLayer);
 }
 
+// Déroulement antiméridien Pacifique : regroupe les îles Fidji (-179.9° -> +180.1°)
+// à l'Est de la Nouvelle-Zélande au lieu de les couper en deux des deux côtés du globe.
+function displayLon(lon) {
+  return lon < -150 ? lon + 360 : lon;
+}
+
 function renderMap() {
   if (!mapObj || !vaultData) return;
   routeLayer.clearLayers();
@@ -623,11 +629,18 @@ function renderMap() {
   const countryFilter = document.getElementById("map-country-filter").value;
   const bounds = [];
 
-  // 1. Tracé GPS Polarsteps
+  // 1. Tracé GPS Polarsteps (continu à travers l'antiméridien)
   const byTrip = {};
   for (const pt of (vaultData.trace || [])) {
     if (tripFilter && pt[0] !== tripFilter) continue;
-    (byTrip[pt[0]] = byTrip[pt[0]] || []).push([pt[2], pt[3]]);
+    const arr = (byTrip[pt[0]] = byTrip[pt[0]] || []);
+    let lon = displayLon(pt[3]);
+    if (arr.length > 0) {
+      const prevLon = arr[arr.length - 1][1];
+      while (lon - prevLon > 180) lon -= 360;
+      while (lon - prevLon < -180) lon += 360;
+    }
+    arr.push([pt[2], lon]);
   }
   const palette = ["#38bdf8", "#f59e0b", "#22c55e", "#e879f9", "#fb7185", "#a78bfa"];
   Object.values(byTrip).forEach((coords, i) => {
@@ -650,14 +663,15 @@ function renderMap() {
     `).join("");
     steps.forEach((s, idx) => {
       if (s.lat != null && s.lon != null) {
-        bounds.push([s.lat, s.lon]);
-        const mk = L.circleMarker([s.lat, s.lon], {
+        const dlon = displayLon(s.lon);
+        bounds.push([s.lat, dlon]);
+        const mk = L.circleMarker([s.lat, dlon], {
           radius: 6, color: "#fff", weight: 2, fillColor: "#f59e0b", fillOpacity: 0.95
         }).bindPopup(`<b>${esc(s.name)}</b><br><small>${esc(s.country)} · ${esc(s.start)}</small><br><button class="btn" style="margin-top:6px;padding:4px 8px;font-size:12px;" onclick="openPlaceInGallery('${esc(s.country)}','${esc(s.name)}')">Voir les photos</button>`);
         mk.addTo(stepLayer);
       }
       stepListEl.querySelector(`.step-item[data-idx="${idx}"]`).addEventListener("click", () => {
-        if (s.lat != null && s.lon != null) mapObj.setView([s.lat, s.lon], 11);
+        if (s.lat != null && s.lon != null) mapObj.setView([s.lat, displayLon(s.lon)], 11);
         openPlaceInGallery(s.country, "");
       });
     });
@@ -680,14 +694,15 @@ function renderMap() {
   const stride = Math.max(1, Math.floor(geoPhotos.length / 4000));
   for (let i = 0; i < geoPhotos.length; i += stride) {
     const p = geoPhotos[i];
-    bounds.push([p.lat, p.lon]);
+    const dlon = displayLon(p.lon);
+    bounds.push([p.lat, dlon]);
     const icon = L.divIcon({
       className: "",
       html: `<div class="photo-pin"><img loading="lazy" src="${thumbUrl(p.id, "80x80", 1)}" alt=""></div>`,
       iconSize: [34, 34],
       iconAnchor: [17, 17]
     });
-    const m = L.marker([p.lat, p.lon], { icon });
+    const m = L.marker([p.lat, dlon], { icon });
     m.on("click", () => {
       filteredPhotos = geoPhotos;
       openLightbox(i);
