@@ -544,5 +544,77 @@ class TestReclassifyIntelligence(unittest.TestCase):
                 db.close()
 
 
+class TestBookBuilderPro(unittest.TestCase):
+    def test_best_of_selection_and_pdf_generation(self):
+        from src.book_builder import build_books_for_countries, select_best_photos_for_country
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db = StateDB(tmp_path / "books.sqlite")
+            try:
+                db.set_meta("pcloud_publink_code", "PUB_BOOK_TEST")
+                rows_source = []
+                img_files = {}
+                for i in range(1, 15):
+                    city = "Kyoto" if i <= 8 else "Tokyo"
+                    lat, lon = (35.0116, 135.7681) if city == "Kyoto" else (35.6762, 139.6503)
+                    day = f"2023-04-{10 + (i % 5):02d}"
+                    jpg = _make_textured_jpeg(width=1200 if i % 3 else 900, height=900 if i % 3 else 1200, seed=500 + i)
+                    entry = FileEntry(i, f"JP_{i}.jpg", f"/00 Photos Voyage/Japon/JP_{i}.jpg", len(jpg), "image/jpeg", "", "", 5000 + i)
+                    rows_source.append((entry, jpg))
+                    p = tmp_path / f"img_{i}.jpg"
+                    p.write_bytes(jpg)
+                    img_files[i] = p
+
+                    db.upsert_photo_scan({
+                        "fileid": i, "path": entry.path, "name": entry.name,
+                        "size": len(jpg), "hash": str(5000 + i), "width": 1200 if i % 3 else 900, "height": 900 if i % 3 else 1200,
+                        "pcloud_created": "", "taken_at": f"{day}T10:{i:02d}:00+00:00", "taken_source": "exif",
+                        "taken_precision": "second", "gps_lat": lat, "gps_lon": lon,
+                        "camera": "iPhone", "phash": f"{i:016x}", "sharpness": 120.0, "brightness": 125.0,
+                        "clipped_ratio": 0.01, "megapixels": 1.08, "is_screenshot": 0, "is_document": 0,
+                        "quality_score": 60.0 + i, "tech_reject": None,
+                        "country_code": "JP", "country_name": "Japon", "city_name": city,
+                        "step_name": city, "trip_name": "Japon", "loc_source": "exif_gps",
+                        "loc_confidence": "high", "loc_lat": lat, "loc_lon": lon,
+                    })
+                    db.mark_kept(i, f"Japon/2023-04 - {city}", f"{day}_{i:04d}.jpg")
+                    db.mark_copied(i, 50000 + i, f"{day}_{i:04d}.jpg", str(5000 + i), len(jpg))
+                db.commit()
+
+                # Sélection Best-of équilibrée (demande 10 sur 14 -> doit représenter Kyoto ET Tokyo)
+                all_jp = [dict(r) for r in db.copied_photos()]
+                sel = select_best_photos_for_country(all_jp, target_count=10)
+                self.assertEqual(len(sel), 10)
+                cities_sel = {r["city_name"] for r in sel}
+                self.assertEqual(cities_sel, {"Kyoto", "Tokyo"})
+
+                # FakePCloud étendu pour supporter copy_file_to depuis dest_fileid
+                pc = FakePCloud(rows_source, [])
+                for i, (e, jpg) in enumerate(rows_source, start=1):
+                    pc.source_files[50000 + i] = (e, jpg)
+
+                res = build_books_for_countries(
+                    db=db,
+                    pc=pc,
+                    pcloud_host="https://eapi.pcloud.com",
+                    target_per_country=10,
+                    only_country="Japon",
+                    image_fetcher=lambda rows_in, out_dir: {int(r["fileid"]): img_files[int(r["fileid"])] for r in rows_in},
+                )
+                self.assertEqual(len(res), 1)
+                self.assertEqual(res[0]["country"], "Japon")
+                self.assertEqual(res[0]["selected"], 10)
+                self.assertEqual(res[0]["copied_bestof"], 10)
+                self.assertGreaterEqual(res[0]["pdf_pages"], 5)
+
+                pdf_bytes = pc.download_bytes("/_Tri_Polarsteps_Bot/Livres_Photo_Pro/Japon", "Japon_Livre_Photo.pdf")
+                self.assertIsNotNone(pdf_bytes)
+                self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+                self.assertGreater(len(pdf_bytes), 20_000)
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

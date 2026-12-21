@@ -1,0 +1,42 @@
+name: generer-livres-photo-pro
+
+# Génère les dossiers « Best-of prêt à imprimer » + les Livres Photo PDF mis en page par pays
+# directement dans /_Tri_Polarsteps_Bot/Livres_Photo_Pro/ sur votre pCloud (Mac éteint).
+on:
+  workflow_dispatch:
+    inputs:
+      country:
+        description: "Un pays précis (ex: Japon) ou laisser vide pour TOUS les pays"
+        required: false
+        default: ""
+      photos_per_country:
+        description: "Nombre max de photos Best-of par pays (~80 pages pour 180 photos)"
+        required: false
+        default: "180"
+
+jobs:
+  livres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Installer les dépendances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Générer les Livres Photo Pro (PDF + Best-of pCloud)
+        env:
+          PCLOUD_TOKEN: ${{ secrets.PCLOUD_TOKEN }}
+          PCLOUD_HOST: ${{ vars.PCLOUD_HOST }}
+          CONFIG_PATH: config.yaml
+        run: |
+          python -m src.cli build-books \
+            --country "${{ github.event.inputs.country }}" \
+            --photos-per-country "${{ github.event.inputs.photos_per_country }}"
