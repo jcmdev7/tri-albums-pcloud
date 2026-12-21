@@ -601,6 +601,7 @@ class TestBookBuilderPro(unittest.TestCase):
                     target_per_country=10,
                     only_country="  japon ",
                     image_fetcher=lambda rows_in, out_dir: {int(r["fileid"]): img_files[int(r["fileid"])] for r in rows_in},
+                    offline_map=True,
                 )
                 self.assertEqual(len(res), 1)
                 self.assertEqual(res[0]["country"], "Japon")
@@ -614,6 +615,59 @@ class TestBookBuilderPro(unittest.TestCase):
                 self.assertGreater(len(pdf_bytes), 20_000)
             finally:
                 db.close()
+
+    def test_ai_curator_filters_boring_photos_and_keeps_diverse_winners(self):
+        from src.ai_curator import curate_country_photos_ai
+
+        rows = []
+        for i in range(1, 13):
+            rows.append({
+                "fileid": i, "dest_fileid": 9000 + i, "kept": 1,
+                "country_code": "JP", "country_name": "Japon", "city_name": "Kyoto",
+                "taken_at": f"2023-04-12T10:{i:02d}:00+00:00", "taken_source": "exif",
+                "quality_score": 70.0, "megapixels": 12.0,
+            })
+
+        def fake_thumbs(pool, out_dir):
+            m = {}
+            for r in pool:
+                p = out_dir / f"{r['fileid']}.jpg"
+                p.write_bytes(b"jpg")
+                m[int(r["fileid"])] = p
+            return m
+
+        # 1..4 = belles photos uniques (proches du vecteur positif [1, 0, ...]),
+        # 5..8 = photos ennuyeuses/panneaux (proches du vecteur négatif [0, 1, ...]),
+        # 9..12 = doublons sémantiques quasi-identiques à photo 1
+        def fake_img_emb(paths):
+            vecs = []
+            for p in paths:
+                fid = int(p.stem)
+                if fid in (1, 2, 3, 4):
+                    v = np.zeros(8, dtype=np.float32)
+                    v[0] = 0.85
+                    v[fid] = 0.52  # chaque photo 1..4 a sa propre scène distincte
+                elif fid in (5, 6, 7, 8):
+                    v = np.array([0.05, 0.99, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+                else:
+                    v = np.array([0.85, 0.52, 0, 0, 0, 0, 0, 0], dtype=np.float32)  # quasi-identique à fid=1
+                vecs.append(v / np.linalg.norm(v))
+            return np.vstack(vecs)
+
+        def fake_txt_emb(texts):
+            is_pos = any("breathtaking" in t for t in texts)
+            v = np.array([1.0, 0.0, 0, 0, 0, 0, 0, 0], dtype=np.float32) if is_pos else np.array([0.0, 1.0, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+            return np.tile(v, (len(texts), 1))
+
+        chosen = curate_country_photos_ai(
+            rows,
+            target_count=4,
+            image_embedder=fake_img_emb,
+            text_embedder=fake_txt_emb,
+            thumb_fetcher=fake_thumbs,
+        )
+        chosen_ids = {int(r["fileid"]) for r in chosen}
+        self.assertEqual(chosen_ids, {1, 2, 3, 4})
 
 
 if __name__ == "__main__":

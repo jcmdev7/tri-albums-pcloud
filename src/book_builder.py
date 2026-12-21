@@ -1,33 +1,24 @@
-"""Générateur de Livres Photo Pro par pays (PDF mis en page + dossier Best-of prêt à imprimer sur pCloud).
+"""Générateur de Livres Photo Pro par pays — Édition Galerie Sombre « National Geographic ».
 
-Pour chaque pays :
-1. Sélection éditoriale « Best-of » (jusqu'à N photos, défaut 180) :
-   - Répartition équilibrée sur tous les chapitres (villes/étapes dans l'ordre chronologique).
-   - Diversité visuelle anti-répétition (distance de Hamming pHash >= 14 entre photos d'un même chapitre).
-   - Privilégie la netteté, la bonne exposition et la résolution.
-2. Dossier prêt à imprimer sur pCloud (`/_Tri_Polarsteps_Bot/Livres_Photo_Pro/<Pays>/Photos_BestOf/`) :
-   - Copies côté serveur pCloud en qualité 100 % originale, numérotées chronologiquement (`001_2023-04-12_Kyoto.jpg`).
-3. Livre Photo PDF A4 Paysage (`/_Tri_Polarsteps_Bot/Livres_Photo_Pro/<Pays>/<Pays>_Livre_Photo.pdf`) :
-   - Couverture pleine page avec la plus belle photo paysage du pays.
-   - Page Itinéraire & Carte vectorielle du pays (contour Natural Earth + trace GPS Polarsteps + étapes).
-   - Chapitres chronologiques avec mises en page variées (Hero pleine page, Triptyque, Diptyque, Grille 2x2)
-     respectant l'orientation portrait/paysage sans jamais rogner les photos.
-   - Page finale de clôture (statistiques du voyage).
+Fonctionnalités :
+1. Curation IA CLIP (`ai_curator.py`) : sélectionne les ~180 meilleures photos par pays
+   (score esthétique + élimination des photos inutiles + diversité sémantique MMR).
+2. Carte HD Esri (`map_renderer.py`) : vraies tuiles cartographiques avec tracé doré
+   et pastilles numérotées (1, 2, 3...) + légende alignée ultra-lisible à droite.
+3. Design Galerie Sombre (fond charbon #0C1017, accents dorés #E5A93C, typographie
+   éditoriale serif + sans-serif, ouvertures de chapitres immersives avec textes Polarsteps,
+   compositions magazine variées sans jamais rogner les photos).
+4. Dossier `Photos_BestOf/` prêt à imprimer en qualité 100 % originale sur pCloud.
 """
 
 from __future__ import annotations
 
-import io
 import logging
-import math
 import tempfile
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-import imagehash
 import requests
 from PIL import Image, ImageOps
 from reportlab.lib import colors
@@ -36,8 +27,10 @@ from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdf_canvas
 
+from .ai_curator import curate_country_photos_ai
 from .db import StateDB
-from .geo import GeoEngine, get_geo_engine, haversine_km, normalize_text
+from .geo import GeoEngine, get_geo_engine, normalize_text
+from .map_renderer import render_country_map_hd
 from .pcloud import PCloudClient, PCloudError
 from .resolver import sanitize_folder_segment
 
@@ -46,16 +39,15 @@ log = logging.getLogger("book_builder")
 BOOKS_ROOT = "/_Tri_Polarsteps_Bot/Livres_Photo_Pro"
 PAGE_W, PAGE_H = landscape(A4)  # 297 x 210 mm
 
-# Palette éditoriale sobre et haut de gamme
-COL_PAPER = colors.HexColor("#FAF9F6")
-COL_INK = colors.HexColor("#1E293B")
-COL_MUTED = colors.HexColor("#64748B")
-COL_ACCENT = colors.HexColor("#B45309")     # Or / ambre voyage
-COL_LINE = colors.HexColor("#E2E8F0")
-COL_OCEAN = colors.HexColor("#EFF6FF")
-COL_LAND = colors.HexColor("#E2E8F0")
-COL_LAND_STROKE = colors.HexColor("#94A3B8")
-COL_ROUTE = colors.HexColor("#D97706")
+# Palette Galerie Sombre « National Geographic »
+COL_BG = colors.HexColor("#0C1017")          # Charbon profond
+COL_SURFACE = colors.HexColor("#141B26")     # Ardoise sombre pour panneaux
+COL_BORDER = colors.HexColor("#263245")      # Filet subtil
+COL_FRAME = colors.HexColor("#1E293B")       # Cadre photo discret
+COL_TEXT = colors.HexColor("#F1F5F9")        # Blanc doux
+COL_MUTED = colors.HexColor("#94A3B8")       # Gris argenté
+COL_GOLD = colors.HexColor("#E5A93C")        # Or éditorial National Geographic
+COL_GOLD_DIM = colors.HexColor("#A17424")
 
 MONTHS_FR = {
     "01": "Janvier", "02": "Février", "03": "Mars", "04": "Avril",
@@ -86,9 +78,7 @@ def _format_period_fr(dates: list[str]) -> str:
 
 
 def _is_landscape(row: dict[str, Any]) -> bool:
-    w = row.get("width") or 0
-    h = row.get("height") or 0
-    return w >= h
+    return (row.get("width") or 0) >= (row.get("height") or 0)
 
 
 def _chapter_label(row: dict[str, Any]) -> str:
@@ -100,91 +90,16 @@ def _chapter_label(row: dict[str, Any]) -> str:
 def select_best_photos_for_country(
     country_rows: list[dict[str, Any]],
     target_count: int = 180,
-    min_phash_distance: int = 14,
+    pcloud_host: str = "https://eapi.pcloud.com",
+    publink_code: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Sélection éditoriale diversifiée et chronologique pour un pays donné."""
-    eligible = [r for r in country_rows if r.get("kept") == 1 and r.get("dest_fileid")]
-    if len(eligible) <= target_count:
-        return sorted(eligible, key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
-
-    # Regroupement par chapitre chronologique (mois + ville/étape)
-    by_chapter: dict[str, list[dict[str, Any]]] = {}
-    for r in eligible:
-        by_chapter.setdefault(_chapter_label(r), []).append(r)
-
-    # Allocation proportionnelle adoucie (racine carrée) pour que chaque étape soit bien représentée
-    weights = {ch: math.sqrt(len(items)) for ch, items in by_chapter.items()}
-    total_w = sum(weights.values()) or 1.0
-    quotas: dict[str, int] = {}
-    for ch, items in by_chapter.items():
-        q = max(2, int(round(target_count * weights[ch] / total_w)))
-        quotas[ch] = min(len(items), q)
-
-    # Ajustement exact pour tendre vers target_count
-    while sum(quotas.values()) > target_count:
-        biggest = max(quotas, key=lambda c: quotas[c])
-        if quotas[biggest] <= 2:
-            break
-        quotas[biggest] -= 1
-    while sum(quotas.values()) < target_count:
-        growable = [c for c, items in by_chapter.items() if quotas[c] < len(items)]
-        if not growable:
-            break
-        best_c = max(growable, key=lambda c: (len(by_chapter[c]) - quotas[c]))
-        quotas[best_c] += 1
-
-    selected: list[dict[str, Any]] = []
-    for ch, items in by_chapter.items():
-        quota = quotas[ch]
-        ranked = sorted(
-            items,
-            key=lambda r: (
-                float(r.get("quality_score") or 0.0),
-                float(r.get("megapixels") or 0.0),
-                -int(r["fileid"]),
-            ),
-            reverse=True,
-        )
-
-        # Passe 1 : diversité stricte (pHash >= min_phash_distance) + étalement sur les journées
-        chosen_ch: list[dict[str, Any]] = []
-        chosen_hashes: list[Any] = []
-        chosen_ids: set[int] = set()
-        day_counts: Counter[str] = Counter()
-        unique_days = max(1, len({(r.get("taken_at") or "")[:10] for r in items}))
-        soft_day_cap = max(3, int(math.ceil(quota / unique_days * 1.6)))
-
-        for pass_dist, enforce_day_cap in ((min_phash_distance, True), (min_phash_distance // 2, False), (0, False)):
-            for r in ranked:
-                if len(chosen_ch) >= quota:
-                    break
-                fid = int(r["fileid"])
-                if fid in chosen_ids:
-                    continue
-                day = (r.get("taken_at") or "")[:10]
-                if enforce_day_cap and day and day_counts[day] >= soft_day_cap:
-                    continue
-                ph = None
-                if r.get("phash"):
-                    try:
-                        ph = imagehash.hex_to_hash(r["phash"])
-                    except Exception:
-                        ph = None
-                if pass_dist > 0 and ph is not None:
-                    if any((ph - prev) < pass_dist for prev in chosen_hashes):
-                        continue
-                chosen_ch.append(r)
-                chosen_ids.add(fid)
-                if ph is not None:
-                    chosen_hashes.append(ph)
-                if day:
-                    day_counts[day] += 1
-
-        selected.extend(chosen_ch)
-
-    # Tri chronologique final pour la lecture du livre
-    selected.sort(key=lambda r: (r.get("taken_at") or "9999", r.get("city_name") or "", int(r["fileid"])))
-    return selected[:target_count]
+    """Sélection éditoriale IA (CLIP esthétique + diversité sémantique) avec repli propre."""
+    return curate_country_photos_ai(
+        country_rows=country_rows,
+        target_count=target_count,
+        pcloud_host=pcloud_host,
+        publink_code=publink_code,
+    )
 
 
 def _download_book_images(
@@ -202,10 +117,12 @@ def _download_book_images(
         fid = int(r["fileid"])
         dest_id = int(r["dest_fileid"])
         target = out_dir / f"{fid}.jpg"
-        url = f"{base}/getpubthumb"
-        params = {"code": publink_code, "fileid": dest_id, "size": "1600x1024", "crop": 0}
         try:
-            resp = session.get(url, params=params, timeout=45)
+            resp = session.get(
+                f"{base}/getpubthumb",
+                params={"code": publink_code, "fileid": dest_id, "size": "1600x1024", "crop": 0},
+                timeout=45,
+            )
             if resp.status_code == 200 and resp.content and resp.content[:2] == b"\xff\xd8":
                 target.write_bytes(resp.content)
                 return fid, target
@@ -223,7 +140,42 @@ def _download_book_images(
     return result
 
 
-# ------------------------------------------------------------------ Dessin PDF (ReportLab)
+# ------------------------------------------------------------------ Dessin PDF Galerie Sombre
+
+def _draw_gradient_band(c: pdf_canvas.Canvas, y_bottom: float, height: float, max_alpha: float = 0.88, steps: int = 18) -> None:
+    """Voile dégradé sombre cinéma (du transparent en haut au charbon profond en bas)."""
+    c.saveState()
+    band_h = height / steps
+    for i in range(steps):
+        # i=0 en bas (plus opaque), i=steps-1 en haut (quasi transparent)
+        frac = 1.0 - (i / steps)
+        alpha = max_alpha * (frac ** 1.6)
+        c.setFillColor(colors.Color(0.047, 0.063, 0.090, alpha=alpha))
+        c.rect(0, y_bottom + i * band_h, PAGE_W, band_h + 0.5, stroke=0, fill=1)
+    c.restoreState()
+
+
+def _draw_image_cover(c: pdf_canvas.Canvas, img_path: Path, x: float, y: float, w: float, h: float) -> None:
+    """Dessine une image en remplissage plein cadre (pour couvertures & ouvertures Hero)."""
+    try:
+        with Image.open(img_path) as im:
+            im = ImageOps.exif_transpose(im)
+            iw, ih = im.size
+    except Exception:
+        return
+    if iw <= 0 or ih <= 0:
+        return
+    scale = max(w / iw, h / ih)
+    dw, dh = iw * scale, ih * scale
+    dx = x + (w - dw) / 2.0
+    dy = y + (h - dh) / 2.0
+    c.saveState()
+    clip = c.beginPath()
+    clip.rect(x, y, w, h)
+    c.clipPath(clip, stroke=0, fill=0)
+    c.drawImage(ImageReader(str(img_path)), dx, dy, width=dw, height=dh)
+    c.restoreState()
+
 
 def _draw_image_fit(
     c: pdf_canvas.Canvas,
@@ -233,9 +185,8 @@ def _draw_image_fit(
     box_w: float,
     box_h: float,
     caption: str = "",
-    border: bool = True,
 ) -> None:
-    """Dessine une image centrée dans sa boîte SANS JAMAIS LA ROGNER ni la déformer."""
+    """Dessine une photo centrée sur fond sombre SANS JAMAIS LA ROGNER, avec filet fin galerie."""
     try:
         with Image.open(img_path) as im:
             im = ImageOps.exif_transpose(im)
@@ -245,7 +196,7 @@ def _draw_image_fit(
     if iw <= 0 or ih <= 0:
         return
 
-    cap_h = 4.5 * mm if caption else 0.0
+    cap_h = 4.6 * mm if caption else 0.0
     avail_h = max(10.0, box_h - cap_h)
     scale = min(box_w / iw, avail_h / ih)
     draw_w = iw * scale
@@ -253,21 +204,19 @@ def _draw_image_fit(
     dx = box_x + (box_w - draw_w) / 2.0
     dy = box_y + cap_h + (avail_h - draw_h) / 2.0
 
-    # Ombre légère + cadre fin
-    if border:
-        c.saveState()
-        c.setFillColor(colors.HexColor("#E2E8F0"))
-        c.rect(dx + 1.2, dy - 1.2, draw_w, draw_h, stroke=0, fill=1)
-        c.restoreState()
+    # Léger filet d'exposition autour de la photo
+    c.saveState()
+    c.setFillColor(colors.HexColor("#06080D"))
+    c.rect(dx + 1.5, dy - 1.5, draw_w, draw_h, stroke=0, fill=1)
+    c.restoreState()
 
     c.drawImage(ImageReader(str(img_path)), dx, dy, width=draw_w, height=draw_h, preserveAspectRatio=True, mask="auto")
 
-    if border:
-        c.saveState()
-        c.setStrokeColor(colors.HexColor("#CBD5E1"))
-        c.setLineWidth(0.4)
-        c.rect(dx, dy, draw_w, draw_h, stroke=1, fill=0)
-        c.restoreState()
+    c.saveState()
+    c.setStrokeColor(COL_BORDER)
+    c.setLineWidth(0.55)
+    c.rect(dx, dy, draw_w, draw_h, stroke=1, fill=0)
+    c.restoreState()
 
     if caption:
         c.saveState()
@@ -285,212 +234,153 @@ def _draw_cover_page(
     photo_count: int,
     chapter_count: int,
 ) -> None:
-    c.setFillColor(colors.HexColor("#0F172A"))
+    c.setFillColor(COL_BG)
     c.rect(0, 0, PAGE_W, PAGE_H, stroke=0, fill=1)
 
     if cover_img_path and cover_img_path.exists():
-        try:
-            with Image.open(cover_img_path) as im:
-                im = ImageOps.exif_transpose(im)
-                iw, ih = im.size
-            # Remplissage élégant en cover (centré)
-            scale = max(PAGE_W / iw, PAGE_H / ih)
-            dw, dh = iw * scale, ih * scale
-            dx, dy = (PAGE_W - dw) / 2.0, (PAGE_H - dh) / 2.0
-            c.drawImage(ImageReader(str(cover_img_path)), dx, dy, width=dw, height=dh)
-        except Exception:
-            pass
+        _draw_image_cover(c, cover_img_path, 0, 0, PAGE_W, PAGE_H)
 
-    # Bandeau sombre semi-opaque en bas pour une lisibilité typographique parfaite
+    _draw_gradient_band(c, 0, 86 * mm, max_alpha=0.92, steps=22)
+
     c.saveState()
-    c.setFillColor(colors.Color(0.05, 0.09, 0.16, alpha=0.78))
-    c.rect(0, 0, PAGE_W, 56 * mm, stroke=0, fill=1)
-    c.setStrokeColor(COL_ACCENT)
-    c.setLineWidth(1.5)
-    c.line(20 * mm, 44 * mm, 52 * mm, 44 * mm)
+    # Accent vertical / barre dorée signature National Geographic
+    c.setFillColor(COL_GOLD)
+    c.rect(18 * mm, 16 * mm, 2.6 * mm, 38 * mm, stroke=0, fill=1)
+
+    c.setFillColor(COL_GOLD)
+    c.setFont("Helvetica-Bold", 9.5)
+    c.drawString(25 * mm, 48 * mm, "CARNET DE VOYAGE  ·  ÉDITION GALERIE")
 
     c.setFillColor(colors.white)
-    c.setFont("Helvetica-Bold", 34)
-    c.drawString(20 * mm, 27 * mm, country_name.upper())
+    c.setFont("Times-Bold", 40)
+    c.drawString(25 * mm, 29 * mm, country_name.upper())
 
-    c.setFillColor(colors.HexColor("#E2E8F0"))
-    c.setFont("Helvetica", 13)
-    subtitle_parts = [p for p in (period_str, f"{chapter_count} étapes", f"{photo_count} photographies") if p]
-    c.drawString(20 * mm, 15 * mm, "   ·   ".join(subtitle_parts))
+    c.setFillColor(colors.HexColor("#CBD5E1"))
+    c.setFont("Helvetica", 12)
+    subtitle_parts = [p for p in (period_str, f"{chapter_count} chapitres", f"{photo_count} photographies") if p]
+    c.drawString(25 * mm, 18 * mm, "   ·   ".join(subtitle_parts))
     c.restoreState()
     c.showPage()
 
 
-def _draw_country_map_and_toc(
+def _draw_map_and_itinerary_page(
     c: pdf_canvas.Canvas,
-    country_code: str | None,
     country_name: str,
+    map_png: Path,
+    stops: list[dict[str, Any]],
     chapters: list[tuple[str, list[dict[str, Any]]]],
-    geo: GeoEngine,
 ) -> None:
-    """Page 2 : Carte vectorielle du pays (polygone Natural Earth + points GPS) + Sommaire."""
-    c.setFillColor(COL_PAPER)
+    """Page 2 : Vraie carte HD Esri à gauche + Légende numérotée ultra-lisible à droite."""
+    c.setFillColor(COL_BG)
     c.rect(0, 0, PAGE_W, PAGE_H, stroke=0, fill=1)
 
-    c.setFillColor(COL_INK)
-    c.setFont("Helvetica-Bold", 20)
-    c.drawString(18 * mm, PAGE_H - 22 * mm, f"Itinéraire — {country_name}")
-    c.setStrokeColor(COL_ACCENT)
+    # En-tête de page
+    c.setFillColor(COL_GOLD)
+    c.setFont("Helvetica-Bold", 8.5)
+    c.drawString(16 * mm, PAGE_H - 13 * mm, "ITINÉRAIRE DU VOYAGE")
+    c.setFillColor(COL_TEXT)
+    c.setFont("Times-Bold", 22)
+    c.drawString(16 * mm, PAGE_H - 22.5 * mm, country_name)
+    c.setStrokeColor(COL_GOLD)
     c.setLineWidth(1.2)
-    c.line(18 * mm, PAGE_H - 26 * mm, 56 * mm, PAGE_H - 26 * mm)
+    c.line(16 * mm, PAGE_H - 25.5 * mm, 48 * mm, PAGE_H - 25.5 * mm)
 
-    # Zone carte à gauche (165 x 150 mm)
-    mx, my, mw, mh = 18 * mm, 22 * mm, 162 * mm, 152 * mm
-    c.setFillColor(COL_OCEAN)
-    c.setStrokeColor(COL_LINE)
+    # Carte HD à gauche (172 x 154 mm)
+    mx, my, mw, mh = 16 * mm, 16 * mm, 172 * mm, 158 * mm
+    if map_png.exists():
+        c.drawImage(ImageReader(str(map_png)), mx, my, width=mw, height=mh, preserveAspectRatio=False)
+    c.setStrokeColor(COL_BORDER)
+    c.setLineWidth(1.0)
+    c.rect(mx, my, mw, mh, stroke=1, fill=0)
+
+    # Panneau légende numérotée à droite (fond ardoise sombre ultra-lisible)
+    px, py, pw, ph = 194 * mm, 16 * mm, PAGE_W - 194 * mm - 16 * mm, 158 * mm
+    c.setFillColor(COL_SURFACE)
+    c.setStrokeColor(COL_BORDER)
     c.setLineWidth(0.8)
-    c.rect(mx, my, mw, mh, stroke=1, fill=1)
+    c.roundRect(px, py, pw, ph, 4 * mm, stroke=1, fill=1)
 
-    # Collecter les points GPS des photos sélectionnées (dépliage antiméridien pour Fidji)
-    def _unwrap(lo: float) -> float:
-        return lo + 360.0 if lo < -150.0 else lo
+    ty = py + ph - 10 * mm
+    c.setFillColor(COL_GOLD)
+    c.setFont("Helvetica-Bold", 9)
+    c.drawString(px + 6 * mm, ty, "ÉTAPES NUMÉROTÉES" if stops else "CHAPITRES")
+    ty -= 7.5 * mm
 
-    pts: list[tuple[float, float, str]] = []
-    for ch_name, items in chapters:
-        for r in items:
-            lat = r.get("gps_lat") if r.get("gps_lat") is not None else r.get("loc_lat")
-            lon = r.get("gps_lon") if r.get("gps_lon") is not None else r.get("loc_lon")
-            if lat is not None and lon is not None:
-                pts.append((float(lat), _unwrap(float(lon)), r.get("city_name") or r.get("step_name") or ""))
+    if stops:
+        for s in stops[:16]:
+            if ty < py + 8 * mm:
+                break
+            # Pastille or numérotée identique à la carte
+            cx_b = px + 9 * mm
+            cy_b = ty + 1.2 * mm
+            c.setFillColor(COL_GOLD)
+            c.circle(cx_b, cy_b, 2.8 * mm, stroke=0, fill=1)
+            c.setFillColor(COL_BG)
+            c.setFont("Helvetica-Bold", 7.2)
+            c.drawCentredString(cx_b, cy_b - 2.3, str(s["num"]))
 
-    # Polygones Natural Earth pour ce pays
-    country_geoms = []
-    if country_code:
-        for geom, code in zip(geo._geoms, geo._codes):
-            if code == country_code.upper():
-                country_geoms.append(geom)
+            c.setFillColor(COL_TEXT)
+            c.setFont("Helvetica-Bold", 8.5)
+            c.drawString(px + 14.5 * mm, ty + 0.5 * mm, str(s["name"])[:24])
 
-    # Emprise (bounding box)
-    all_lons: list[float] = [p[1] for p in pts]
-    all_lats: list[float] = [p[0] for p in pts]
-    poly_rings: list[list[tuple[float, float]]] = []
-    for geom in country_geoms:
-        polys = [geom] if geom.geom_type == "Polygon" else list(getattr(geom, "geoms", []))
-        for poly in polys:
-            ring = [(_unwrap(float(x)), float(y)) for x, y in poly.exterior.coords]
-            # Ignorer les fragments lointains (ex. DOM-TOM si France métropolitaine ou vice versa)
-            if pts:
-                cx = sum(x for x, _ in ring) / len(ring)
-                cy = sum(y for _, y in ring) / len(ring)
-                if min(abs(cx - p[1]) + abs(cy - p[0]) for p in pts) > 25.0:
-                    continue
-            poly_rings.append(ring)
-            for x, y in ring:
-                all_lons.append(x)
-                all_lats.append(y)
-
-    if all_lons and all_lats:
-        min_x, max_x = min(all_lons), max(all_lons)
-        min_y, max_y = min(all_lats), max(all_lats)
-        span_x = max(0.5, max_x - min_x)
-        span_y = max(0.5, max_y - min_y)
-        pad_x, pad_y = span_x * 0.12, span_y * 0.12
-        min_x -= pad_x
-        max_x += pad_x
-        min_y -= pad_y
-        max_y += pad_y
-
-        scale = min((mw - 12 * mm) / (max_x - min_x), (mh - 12 * mm) / (max_y - min_y))
-        off_x = mx + (mw - (max_x - min_x) * scale) / 2.0
-        off_y = my + (mh - (max_y - min_y) * scale) / 2.0
-
-        def proj(lon_u: float, lat: float) -> tuple[float, float]:
-            return off_x + (lon_u - min_x) * scale, off_y + (lat - min_y) * scale
-
-        # Dessiner le contour du pays
-        c.saveState()
-        c.setFillColor(COL_LAND)
-        c.setStrokeColor(COL_LAND_STROKE)
-        c.setLineWidth(0.6)
-        for ring in poly_rings:
-            p = c.beginPath()
-            x0, y0 = proj(ring[0][0], ring[0][1])
-            p.moveTo(x0, y0)
-            for x, y in ring[1:]:
-                px, py = proj(x, y)
-                p.lineTo(px, py)
-            p.close()
-            c.drawPath(p, stroke=1, fill=1)
-
-        # Tracé reliant les lieux dans l'ordre chronologique
-        if len(pts) >= 2:
-            c.setStrokeColor(COL_ROUTE)
-            c.setLineWidth(1.4)
-            p = c.beginPath()
-            x0, y0 = proj(pts[0][1], pts[0][0])
-            p.moveTo(x0, y0)
-            for lat, lon_u, _ in pts[1:]:
-                px, py = proj(lon_u, lat)
-                p.lineTo(px, py)
-            c.drawPath(p, stroke=1, fill=0)
-
-        # Points d'étapes uniques
-        seen_places: set[str] = set()
-        for lat, lon_u, label in pts:
-            key = label or f"{round(lat, 1)},{round(lon_u, 1)}"
-            if key in seen_places:
-                continue
-            seen_places.add(key)
-            px, py = proj(lon_u, lat)
-            c.setFillColor(COL_ACCENT)
-            c.setStrokeColor(colors.white)
-            c.setLineWidth(1.0)
-            c.circle(px, py, 2.8, stroke=1, fill=1)
-            if label and len(seen_places) <= 12:
-                c.setFillColor(COL_INK)
-                c.setFont("Helvetica-Bold", 6.8)
-                c.drawString(px + 4, py - 2, label[:22])
-        c.restoreState()
-
-    # Sommaire des chapitres à droite
-    tx = 190 * mm
-    ty = PAGE_H - 36 * mm
-    c.setFillColor(COL_INK)
-    c.setFont("Helvetica-Bold", 11)
-    c.drawString(tx, ty, "CHAPITRES DU VOYAGE")
-    ty -= 7 * mm
-
-    c.setFont("Helvetica", 8.5)
-    for idx, (ch_name, items) in enumerate(chapters[:24], start=1):
-        if ty < 22 * mm:
             c.setFillColor(COL_MUTED)
-            c.drawString(tx, ty, f"… et {len(chapters) - idx + 1} autre(s) étape(s)")
-            break
-        c.setFillColor(COL_ACCENT)
-        c.setFont("Helvetica-Bold", 8.5)
-        c.drawString(tx, ty, f"{idx:02d}")
-        c.setFillColor(COL_INK)
-        c.setFont("Helvetica", 8.5)
-        c.drawString(tx + 7 * mm, ty, ch_name[:34])
-        c.setFillColor(COL_MUTED)
-        c.drawRightString(PAGE_W - 16 * mm, ty, f"{len(items)} ph.")
-        ty -= 6.0 * mm
+            c.setFont("Helvetica", 7.2)
+            d_label = _format_date_fr(s.get("start_date"))
+            c.drawRightString(px + pw - 5 * mm, ty + 0.5 * mm, d_label[:16])
+            ty -= 8.6 * mm
+    else:
+        for idx, (ch_name, items) in enumerate(chapters[:16], start=1):
+            if ty < py + 8 * mm:
+                break
+            c.setFillColor(COL_GOLD)
+            c.setFont("Helvetica-Bold", 8)
+            c.drawString(px + 6 * mm, ty, f"{idx:02d}")
+            c.setFillColor(COL_TEXT)
+            c.setFont("Helvetica", 8.2)
+            c.drawString(px + 13 * mm, ty, ch_name[:26])
+            c.setFillColor(COL_MUTED)
+            c.drawRightString(px + pw - 5 * mm, ty, f"{len(items)}")
+            ty -= 8.2 * mm
 
     c.showPage()
 
 
 def _draw_page_chrome(c: pdf_canvas.Canvas, country_name: str, chapter_title: str, page_num: int) -> None:
-    c.setFillColor(COL_PAPER)
+    c.setFillColor(COL_BG)
     c.rect(0, 0, PAGE_W, PAGE_H, stroke=0, fill=1)
 
-    # En-tête minimaliste
+    c.setFillColor(COL_GOLD)
+    c.setFont("Helvetica-Bold", 7.5)
+    c.drawString(14 * mm, PAGE_H - 10 * mm, country_name.upper())
     c.setFillColor(COL_MUTED)
     c.setFont("Helvetica", 7.8)
-    c.drawString(16 * mm, PAGE_H - 11 * mm, country_name.upper())
-    c.drawRightString(PAGE_W - 16 * mm, PAGE_H - 11 * mm, chapter_title[:60])
-    c.setStrokeColor(COL_LINE)
-    c.setLineWidth(0.5)
-    c.line(16 * mm, PAGE_H - 13.5 * mm, PAGE_W - 16 * mm, PAGE_H - 13.5 * mm)
+    c.drawRightString(PAGE_W - 14 * mm, PAGE_H - 10 * mm, chapter_title[:65])
 
-    # Numéro de page discret
-    c.setFillColor(COL_MUTED)
-    c.setFont("Helvetica", 8)
-    c.drawCentredString(PAGE_W / 2.0, 7.5 * mm, str(page_num))
+    c.setStrokeColor(COL_BORDER)
+    c.setLineWidth(0.45)
+    c.line(14 * mm, PAGE_H - 12.5 * mm, PAGE_W - 14 * mm, PAGE_H - 12.5 * mm)
+
+    c.setFillColor(COL_GOLD_DIM)
+    c.setFont("Helvetica", 7.8)
+    c.drawCentredString(PAGE_W / 2.0, 6.5 * mm, f"—  {page_num}  —")
+
+
+def _wrap_text(text: str, max_chars: int = 85, max_lines: int = 2) -> list[str]:
+    words = (text or "").strip().split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        if len(cur) + len(w) + 1 <= max_chars:
+            cur = f"{cur} {w}".strip()
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return lines
 
 
 def _caption_for(row: dict[str, Any]) -> str:
@@ -506,14 +396,15 @@ def build_country_pdf(
     img_map: dict[int, Path],
     output_pdf: Path,
     geo: GeoEngine | None = None,
+    step_descriptions: dict[str, str] | None = None,
+    offline_map: bool = False,
 ) -> int:
-    """Construit le Livre Photo PDF A4 Paysage et renvoie le nombre total de pages."""
-    geo = geo or get_geo_engine()
+    """Construit le Livre Photo PDF Édition Galerie Sombre et renvoie le nombre de pages."""
     rows = [r for r in selected_rows if int(r["fileid"]) in img_map]
     if not rows:
         return 0
+    step_descriptions = step_descriptions or {}
 
-    # Regrouper par chapitre chronologique
     chapters: list[tuple[str, list[dict[str, Any]]]] = []
     cur_label: str | None = None
     for r in rows:
@@ -524,79 +415,92 @@ def build_country_pdf(
         else:
             chapters[-1][1].append(r)
 
-    # Choisir la meilleure photo paysage pour la couverture
     landscapes = [r for r in rows if _is_landscape(r)]
-    cover_row = max(landscapes or rows, key=lambda r: float(r.get("quality_score") or 0.0))
+    cover_row = max(
+        landscapes or rows,
+        key=lambda r: float(r.get("ai_score") or r.get("quality_score") or 0.0),
+    )
     period_str = _format_period_fr([r.get("taken_at") or "" for r in rows if r.get("taken_source") in ("exif", "filename")])
 
     c = pdf_canvas.Canvas(str(output_pdf), pagesize=(PAGE_W, PAGE_H))
-    c.setTitle(f"Album Photo — {country_name}")
+    c.setTitle(f"Livre Photo — {country_name}")
     c.setAuthor("Carnet de Voyage pCloud + Polarsteps")
 
-    # Page 1 : Couverture
+    # Page 1 : Couverture cinéma plein cadre
     _draw_cover_page(c, country_name, period_str, img_map.get(int(cover_row["fileid"])), len(rows), len(chapters))
-    # Page 2 : Carte & Sommaire
-    _draw_country_map_and_toc(c, country_code, country_name, chapters, geo)
-    page_num = 3
 
-    # Zone utile intérieure
-    margin_x = 16 * mm
-    top_y = PAGE_H - 18 * mm
-    bot_y = 14 * mm
+    # Page 2 : Vraie carte HD Esri + légende numérotée ultra-lisible
+    with tempfile.TemporaryDirectory(prefix="map_hd_") as mtmp:
+        map_png = Path(mtmp) / "map_hd.png"
+        stops = render_country_map_hd(rows, map_png, offline_fallback=offline_map)
+        _draw_map_and_itinerary_page(c, country_name, map_png, stops, chapters)
+
+    page_num = 3
+    margin_x = 14 * mm
+    top_y = PAGE_H - 16.5 * mm
+    bot_y = 12.5 * mm
     usable_w = PAGE_W - 2 * margin_x
     usable_h = top_y - bot_y
-    gap = 6 * mm
+    gap = 5.5 * mm
 
-    for ch_title, ch_rows in chapters:
-        idx = 0
-        n = len(ch_rows)
-
-        # Page d'ouverture de chapitre avec Hero pleine page pour les beaux chapitres (>= 5 photos)
-        if n >= 5:
-            hero_idx = next((i for i, r in enumerate(ch_rows[:5]) if _is_landscape(r)), 0)
-            hero = ch_rows.pop(hero_idx)
-            n -= 1
-            _draw_page_chrome(c, country_name, ch_title, page_num)
-            # Titre de chapitre élégant
-            c.setFillColor(COL_INK)
-            c.setFont("Helvetica-Bold", 17)
-            c.drawString(margin_x, top_y - 9 * mm, ch_title)
-            c.setStrokeColor(COL_ACCENT)
-            c.setLineWidth(1.2)
-            c.line(margin_x, top_y - 12 * mm, margin_x + 32 * mm, top_y - 12 * mm)
-            _draw_image_fit(
-                c,
-                img_map[int(hero["fileid"])],
-                margin_x,
-                bot_y,
-                usable_w,
-                usable_h - 17 * mm,
-                caption=_caption_for(hero),
+    for ch_idx, (ch_title, ch_rows) in enumerate(chapters, start=1):
+        # Ouverture de chapitre immersive plein cadre pour les chapitres >= 5 photos
+        if len(ch_rows) >= 5:
+            hero_idx = max(
+                range(min(6, len(ch_rows))),
+                key=lambda i: (1 if _is_landscape(ch_rows[i]) else 0, float(ch_rows[i].get("ai_score") or ch_rows[i].get("quality_score") or 0.0)),
             )
+            hero = ch_rows.pop(hero_idx)
+
+            c.setFillColor(COL_BG)
+            c.rect(0, 0, PAGE_W, PAGE_H, stroke=0, fill=1)
+            _draw_image_cover(c, img_map[int(hero["fileid"])], 0, 0, PAGE_W, PAGE_H)
+            _draw_gradient_band(c, 0, 66 * mm, max_alpha=0.90, steps=18)
+
+            c.saveState()
+            c.setFillColor(COL_GOLD)
+            c.setFont("Helvetica-Bold", 9)
+            c.drawString(18 * mm, 38 * mm, f"CHAPITRE {ch_idx:02d}")
+            c.setFillColor(colors.white)
+            c.setFont("Times-Bold", 28)
+            c.drawString(18 * mm, 24 * mm, ch_title[:50])
+
+            # Citation Polarsteps si disponible pour cette étape
+            place_key = (hero.get("step_name") or hero.get("city_name") or "").strip().casefold()
+            desc = step_descriptions.get(place_key, "")
+            if desc:
+                c.setFillColor(colors.HexColor("#CBD5E1"))
+                c.setFont("Times-Italic", 10.5)
+                y_d = 15.5 * mm
+                for line in _wrap_text(desc, max_chars=95, max_lines=2):
+                    c.drawString(18 * mm, y_d, f"« {line} »")
+                    y_d -= 4.5 * mm
+            c.restoreState()
             c.showPage()
             page_num += 1
 
-        # Pages intérieures du chapitre avec mises en page variées
+        # Pages intérieures galerie sombre
+        idx = 0
+        n = len(ch_rows)
         layout_cycle = 0
         while idx < n:
             rem = n - idx
             _draw_page_chrome(c, country_name, ch_title, page_num)
 
-            # Choix de mise en page harmonieuse
             if rem == 1:
                 r0 = ch_rows[idx]
                 _draw_image_fit(c, img_map[int(r0["fileid"])], margin_x, bot_y, usable_w, usable_h, caption=_caption_for(r0))
                 idx += 1
-            elif rem == 2 or (layout_cycle % 3 == 0 and rem >= 2):
-                # Diptyque côte à côte (2 belles grandes photos)
-                half_w = (usable_w - gap) / 2.0
-                for k in range(2):
-                    rk = ch_rows[idx + k]
-                    _draw_image_fit(c, img_map[int(rk["fileid"])], margin_x + k * (half_w + gap), bot_y, half_w, usable_h, caption=_caption_for(rk))
+            elif rem == 2 or (layout_cycle % 4 == 0 and rem >= 2):
+                # Diptyque asymétrique élégant (58% / 42% ou 50/50)
+                w1 = (usable_w - gap) * (0.58 if _is_landscape(ch_rows[idx]) and not _is_landscape(ch_rows[idx + 1]) else 0.50)
+                w2 = usable_w - gap - w1
+                _draw_image_fit(c, img_map[int(ch_rows[idx]["fileid"])], margin_x, bot_y, w1, usable_h, caption=_caption_for(ch_rows[idx]))
+                _draw_image_fit(c, img_map[int(ch_rows[idx + 1]["fileid"])], margin_x + w1 + gap, bot_y, w2, usable_h, caption=_caption_for(ch_rows[idx + 1]))
                 idx += 2
-            elif rem == 3 or (layout_cycle % 3 == 1 and rem >= 3):
-                # Triptyque éditorial : 1 grande photo à gauche (55%) + 2 empilées à droite (45%)
-                left_w = usable_w * 0.54
+            elif rem == 3 or (layout_cycle % 4 == 1 and rem >= 3):
+                # Triptyque magazine : 1 grande photo à gauche + 2 empilées à droite
+                left_w = usable_w * 0.55
                 right_w = usable_w - left_w - gap
                 half_h = (usable_h - gap) / 2.0
                 r0, r1, r2 = ch_rows[idx], ch_rows[idx + 1], ch_rows[idx + 2]
@@ -604,8 +508,13 @@ def build_country_pdf(
                 _draw_image_fit(c, img_map[int(r1["fileid"])], margin_x + left_w + gap, bot_y + half_h + gap, right_w, half_h, caption=_caption_for(r1))
                 _draw_image_fit(c, img_map[int(r2["fileid"])], margin_x + left_w + gap, bot_y, right_w, half_h, caption=_caption_for(r2))
                 idx += 3
+            elif layout_cycle % 4 == 2 and _is_landscape(ch_rows[idx]) and rem >= 5:
+                # Pause respiration : 1 photo cinéma pleine page
+                r0 = ch_rows[idx]
+                _draw_image_fit(c, img_map[int(r0["fileid"])], margin_x, bot_y, usable_w, usable_h, caption=_caption_for(r0))
+                idx += 1
             else:
-                # Grille 2x2 aérée (4 photos)
+                # Grille 2x2 galerie
                 half_w = (usable_w - gap) / 2.0
                 half_h = (usable_h - gap) / 2.0
                 positions = [
@@ -623,22 +532,21 @@ def build_country_pdf(
             c.showPage()
             page_num += 1
 
-    # Page finale : Clôture / Colophon
-    c.setFillColor(COL_PAPER)
+    # Page finale : Clôture élégante sur charbon profond
+    c.setFillColor(COL_BG)
     c.rect(0, 0, PAGE_W, PAGE_H, stroke=0, fill=1)
-    c.setFillColor(COL_INK)
-    c.setFont("Helvetica-Bold", 22)
-    c.drawCentredString(PAGE_W / 2.0, PAGE_H / 2.0 + 18 * mm, country_name)
-    c.setStrokeColor(COL_ACCENT)
-    c.setLineWidth(1.2)
-    c.line(PAGE_W / 2.0 - 22 * mm, PAGE_H / 2.0 + 11 * mm, PAGE_W / 2.0 + 22 * mm, PAGE_H / 2.0 + 11 * mm)
+    c.setFillColor(COL_GOLD)
+    c.rect(PAGE_W / 2.0 - 18 * mm, PAGE_H / 2.0 + 11 * mm, 36 * mm, 1.2, stroke=0, fill=1)
+    c.setFillColor(colors.white)
+    c.setFont("Times-Bold", 26)
+    c.drawCentredString(PAGE_W / 2.0, PAGE_H / 2.0 + 18 * mm, country_name.upper())
     c.setFillColor(COL_MUTED)
     c.setFont("Helvetica", 11)
     c.drawCentredString(PAGE_W / 2.0, PAGE_H / 2.0, period_str or "Carnet de voyage")
     c.drawCentredString(
         PAGE_W / 2.0,
         PAGE_H / 2.0 - 9 * mm,
-        f"{len(rows)} photographies sélectionnées  ·  {len(chapters)} chapitres  ·  {page_num} pages",
+        f"{len(rows)} photographies sélectionnées par IA  ·  {len(chapters)} chapitres  ·  {page_num} pages",
     )
     c.showPage()
     c.save()
@@ -653,12 +561,21 @@ def build_books_for_countries(
     only_country: str | None = None,
     geo: GeoEngine | None = None,
     image_fetcher: Callable[[list[dict[str, Any]], Path], dict[int, Path]] | None = None,
+    offline_map: bool = False,
 ) -> list[dict[str, Any]]:
-    """Génère le dossier Best-of + le Livre Photo PDF sur pCloud pour chaque pays (ou un seul pays)."""
+    """Génère le dossier Best-of + le Livre Photo PDF Galerie Sombre pour chaque pays."""
     geo = geo or get_geo_engine()
     publink_code = db.get_meta("pcloud_publink_code")
     if not publink_code and image_fetcher is None:
         raise RuntimeError("Aucun lien public Albums_V2 disponible pour télécharger les images du livre.")
+
+    # Textes/récits des étapes Polarsteps pour enrichir les ouvertures de chapitres
+    step_descriptions: dict[str, str] = {}
+    for st in db.get_steps():
+        desc = (st["description"] or "").strip()
+        name = (st["name"] or "").strip().casefold()
+        if name and desc and len(desc) > len(step_descriptions.get(name, "")):
+            step_descriptions[name] = desc
 
     all_copied = [dict(r) for r in db.copied_photos()]
     wanted_norm = normalize_text(only_country) if (only_country and only_country.strip()) else ""
@@ -683,10 +600,15 @@ def build_books_for_countries(
     for cname, crows in sorted(by_country.items(), key=lambda x: -len(x[1])):
         safe_country = sanitize_folder_segment(cname, "Pays")
         country_code = crows[0].get("country_code")
-        selected = select_best_photos_for_country(crows, target_count=target_per_country)
-        log.info("Livre Photo %s : %d photo(s) sélectionnée(s) sur %d", cname, len(selected), len(crows))
+        selected = select_best_photos_for_country(
+            crows,
+            target_count=target_per_country,
+            pcloud_host=pcloud_host,
+            publink_code=publink_code if image_fetcher is None else None,
+        )
+        log.info("Livre Photo Pro %s : %d photo(s) sélectionnée(s) par IA sur %d", cname, len(selected), len(crows))
 
-        # 1. Dossier Best-of prêt à imprimer sur pCloud (qualité 100 % originale, idempotent)
+        # 1. Dossier Best-of prêt à imprimer sur pCloud (qualité 100 % originale)
         country_dir = f"{BOOKS_ROOT}/{safe_country}"
         bestof_dir = f"{country_dir}/Photos_BestOf"
         _, bestof_folder_id = pc.ensure_folder(bestof_dir)
@@ -707,7 +629,7 @@ def build_books_for_countries(
             except PCloudError as exc:
                 log.warning("Copie Best-of échouée (%s / %s) : %s", cname, fname, exc)
 
-        # 2. Livre Photo PDF mis en page -> upload dans /_Tri_Polarsteps_Bot/Livres_Photo_Pro/<Pays>/
+        # 2. Livre Photo PDF Édition Galerie Sombre
         with tempfile.TemporaryDirectory(prefix="book_pdf_") as tmp:
             tmp_dir = Path(tmp)
             if image_fetcher is not None:
@@ -717,13 +639,22 @@ def build_books_for_countries(
 
             pdf_name = f"{safe_country}_Livre_Photo.pdf"
             pdf_path = tmp_dir / pdf_name
-            pages = build_country_pdf(cname, country_code, selected, img_map, pdf_path, geo=geo)
+            pages = build_country_pdf(
+                cname,
+                country_code,
+                selected,
+                img_map,
+                pdf_path,
+                geo=geo,
+                step_descriptions=step_descriptions,
+                offline_map=offline_map,
+            )
             pdf_size_mb = 0.0
             if pages > 0 and pdf_path.exists():
                 pdf_bytes = pdf_path.read_bytes()
                 pdf_size_mb = round(len(pdf_bytes) / (1024 * 1024), 2)
                 pc.upload_bytes(pdf_bytes, country_dir, pdf_name)
-                log.info("PDF uploadé : %s/%s (%d pages, %.1f Mo)", country_dir, pdf_name, pages, pdf_size_mb)
+                log.info("PDF Galerie Sombre uploadé : %s/%s (%d pages, %.1f Mo)", country_dir, pdf_name, pages, pdf_size_mb)
 
         results.append({
             "country": cname,
