@@ -1,17 +1,15 @@
-"""Curation IA esthétique & sémantique de haut niveau pour les Livres Photo Pro.
+"""Curation IA esthétique, émotionnelle & rédaction éditoriale pour les Livres Photo Pro.
 
-Deux niveaux intelligents :
-1. Curation CLIP Vision + Texte (`fastembed`, 100 % gratuit & hors-ligne) :
-   - Échantillonnage chronologique équitable (sans biais Laplacien qui écartait les
-     couchers de soleil et portraits doux !), jusqu'à 1 600 candidates par pays.
-   - Scoring esthétique strict avec élimination réelle des photos sans intérêt
-     (sols, panneaux, menus, chambres d'hôtel, nourriture ordinaire, foules de dos).
-   - Diversité sémantique MMR (cosine <= 0.84 par chapitre) pour zéro répétition.
-2. Directeur Artistique Gemini Vision (optionnel, activé automatiquement si le secret
-   `GEMINI_API_KEY` est défini dans GitHub Actions) :
-   - Assemble les pré-sélectionnées en planches-contacts 4x4 numérotées et demande à
-     `gemini-2.5-flash` de choisir, comme un vrai photographe, les clichés les plus
-     émouvants, spectaculaires et dignes d'un beau livre photo.
+Fonctionnalités :
+1. Moments Clés garantis (`book_highlights`, ex. "07-07" -> "Anniversaire de mon fils", min 10 photos).
+2. ★ Favoris de la page web garantis à 100 % et mis en valeur en grand format.
+3. Curation CLIP Vision + Texte (sans biais Laplacien, élimination réelle des photos sans intérêt,
+   diversité sémantique MMR 512D).
+4. Directeur Artistique Gemini 2.5 Flash (activé automatiquement si `GEMINI_API_KEY` est configuré) :
+   - Sélection humaine & émotionnelle sur planches-contacts 4x4 (repère sourires, enfants,
+     fêtes, paysages forts, composition).
+   - Rédaction éditoriale par chapitre : sous-titre poétique + introduction 2-3 phrases en français
+     + légende évocatrice pour la photo Hero.
 """
 
 from __future__ import annotations
@@ -42,9 +40,9 @@ CLIP_TEXT_MODEL = "Qdrant/clip-ViT-B-32-text"
 POSITIVE_PROMPTS = [
     "a breathtaking award-winning travel landscape photograph with dramatic golden light",
     "an iconic temple, monument, volcano, rice terraces, waterfall, or stunning architecture",
-    "a vivid memorable travel portrait of smiling people or wildlife in a beautiful setting",
+    "a vivid joyful family travel portrait, smiling child, celebration, or emotional human moment",
     "a dramatic ocean sunset, turquoise lagoon, mountain panorama, or lush tropical scenery",
-    "an authentic vibrant street scene, traditional boats, or cultural moment, National Geographic photo",
+    "an authentic vibrant street scene, traditional boats, wildlife, or National Geographic photo",
 ]
 
 NEGATIVE_PROMPTS = [
@@ -56,7 +54,28 @@ NEGATIVE_PROMPTS = [
 ]
 
 
-def _chapter_key(row: dict[str, Any]) -> str:
+def match_highlight(row: dict[str, Any], highlights: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """Vérifie si une photo correspond à une date / moment clé (format 'AAAA-MM-JJ' ou 'MM-JJ')."""
+    if not highlights:
+        return None
+    taken = row.get("taken_at") or ""
+    if len(taken) < 10 or row.get("taken_source") not in ("exif", "filename"):
+        return None
+    ymd = taken[:10]
+    md = taken[5:10]
+    for h in highlights:
+        target = str(h.get("date") or "").strip()
+        if not target:
+            continue
+        if (len(target) == 10 and ymd == target) or (len(target) == 5 and md == target):
+            return h
+    return None
+
+
+def _chapter_key(row: dict[str, Any], highlights: list[dict[str, Any]] | None = None) -> str:
+    hl = match_highlight(row, highlights)
+    if hl is not None:
+        return f"★ {hl.get('title') or hl.get('date')}"
     place = row.get("step_name") or row.get("city_name") or "Découvertes"
     ym = (row.get("taken_at") or "")[:7] if row.get("taken_source") in ("exif", "filename") else ""
     return f"{ym} · {place}" if ym else str(place)
@@ -133,9 +152,8 @@ def _default_clip_text_embed(texts: list[str]) -> np.ndarray:
     return mat / np.where(norms == 0, 1.0, norms)
 
 
-def _build_contact_sheet_4x4(img_paths: list[Path], cell: int = 240) -> bytes:
-    """Assemble jusqu'à 16 miniatures numérotées (1..16) sur une planche-contact sombre."""
-    cols, rows = 4, 4
+def _build_contact_sheet(img_paths: list[Path], cols: int = 4, rows: int = 4, cell: int = 240) -> bytes:
+    """Assemble des miniatures numérotées (1..N) sur une planche-contact sombre."""
     sheet = Image.new("RGB", (cols * cell, rows * cell), (12, 16, 23))
     draw = ImageDraw.Draw(sheet)
     try:
@@ -143,7 +161,7 @@ def _build_contact_sheet_4x4(img_paths: list[Path], cell: int = 240) -> bytes:
     except Exception:
         font = ImageFont.load_default()
 
-    for idx, p in enumerate(img_paths[:16]):
+    for idx, p in enumerate(img_paths[: cols * rows]):
         r, c = divmod(idx, cols)
         try:
             with Image.open(p) as im:
@@ -154,7 +172,6 @@ def _build_contact_sheet_4x4(img_paths: list[Path], cell: int = 240) -> bytes:
                 sheet.paste(im, (ox, oy))
         except Exception:
             pass
-        # Badge numéro bien visible en haut à gauche de chaque case
         bx, by = c * cell + 6, r * cell + 6
         draw.rectangle((bx, by, bx + 36, by + 28), fill=(229, 169, 60))
         draw.text((bx + 6, by + 3), str(idx + 1), fill=(12, 16, 23), font=font)
@@ -164,57 +181,82 @@ def _build_contact_sheet_4x4(img_paths: list[Path], cell: int = 240) -> bytes:
     return buf.getvalue()
 
 
+def _call_gemini_json(session: requests.Session, api_key: str, prompt: str, jpeg_bytes: bytes) -> dict[str, Any] | None:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
+            ]
+        }],
+        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+    }
+    for attempt in range(3):
+        resp = session.post(url, json=payload, timeout=50)
+        if resp.status_code == 429:
+            time.sleep(4 * (attempt + 1))
+            continue
+        resp.raise_for_status()
+        txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        m = re.search(r"\{.*\}", txt, re.DOTALL)
+        return json.loads(m.group(0) if m else txt)
+    return None
+
+
 def _refine_with_gemini_art_director(
     candidates: list[dict[str, Any]],
     thumb_map: dict[int, Path],
     target_count: int,
     api_key: str,
+    highlights: list[dict[str, Any]] | None = None,
+    favorite_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Demande à Gemini 2.5 Flash de choisir les vrais chefs-d'œuvre sur des planches-contacts 4x4."""
+    """Gemini 2.5 Flash sélectionne les photos comme un vrai directeur artistique humain."""
+    favorite_ids = favorite_ids or set()
     valid = [r for r in candidates if int(r["fileid"]) in thumb_map]
     if len(valid) <= target_count:
         return valid
 
-    # Garder au max 2.2x le nombre cible pour limiter à ~20-25 planches-contacts
-    shortlist = sorted(valid, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True)[: min(len(valid), int(target_count * 2.2))]
+    # Séparer les favoris (toujours gardés !) du reste à arbitrer par Gemini
+    pinned_favs = [dict(r) for r in valid if int(r["fileid"]) in favorite_ids]
+    to_judge = [r for r in valid if int(r["fileid"]) not in favorite_ids]
+    remaining_target = max(10, target_count - len(pinned_favs))
+
+    shortlist = sorted(
+        to_judge,
+        key=lambda r: (1 if match_highlight(r, highlights) else 0, float(r.get("ai_score") or 0.0)),
+        reverse=True,
+    )[: min(len(to_judge), int(remaining_target * 2.2))]
     shortlist.sort(key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
 
     n_sheets = math.ceil(len(shortlist) / 16)
-    per_sheet_max = max(2, min(10, int(math.ceil(target_count / max(1, n_sheets)))))
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    per_sheet_max = max(3, min(10, int(math.ceil(remaining_target / max(1, n_sheets)))))
 
-    chosen: list[dict[str, Any]] = []
+    chosen: list[dict[str, Any]] = list(pinned_favs)
     session = requests.Session()
     for start in range(0, len(shortlist), 16):
         batch = shortlist[start: start + 16]
-        sheet_jpg = _build_contact_sheet_4x4([thumb_map[int(r["fileid"])] for r in batch])
-        b64_img = base64.b64encode(sheet_jpg).decode("ascii")
+        hl_titles = {str(h.get("title") or "") for r in batch if (h := match_highlight(r, highlights))}
+        hl_note = (
+            f" ATTENTION : cette planche contient un MOMENT CLÉ FAMILIAL ({', '.join(hl_titles)}) — "
+            f"privilégie fortement les sourires, la fête, les visages et l'émotion !"
+            if hl_titles
+            else ""
+        )
+        sheet_jpg = _build_contact_sheet([thumb_map[int(r["fileid"])] for r in batch], cols=4, rows=4)
         prompt = (
             f"Tu es directeur artistique d'un beau livre photo de voyage (style National Geographic). "
-            f"Voici une planche-contact de {len(batch)} photos numérotées de 1 à {len(batch)}. "
-            f"Choisis UNIQUEMENT les {per_sheet_max} meilleures photos maximum (tu peux en choisir moins si la planche est faible) : "
-            f"privilégie les paysages grandioses, belle lumière, architecture/temples, portraits/émotions, faune, scènes fortes. "
+            f"Voici une planche-contact de {len(batch)} photos numérotées de 1 à {len(batch)}.{hl_note} "
+            f"Choisis UNIQUEMENT les {per_sheet_max} meilleures photos maximum : "
+            f"privilégie les moments humains émouvants (sourires, enfants, famille, fêtes), les paysages grandioses, "
+            f"la belle lumière, les temples/architectures et la faune. "
             f"Écarte impitoyablement toute photo banale, répétitive, mal cadrée, panneau, sol, chambre d'hôtel, foule de dos ou plat ordinaire. "
             f"Réponds UNIQUEMENT en JSON strict : {{\"keep\": [1, 4, 9], \"hero\": 4}}"
         )
-        payload = {
-            "contents": [{
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
-                ]
-            }],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
         try:
-            resp = session.post(url, json=payload, timeout=45)
-            if resp.status_code == 429:
-                time.sleep(5)
-                resp = session.post(url, json=payload, timeout=45)
-            resp.raise_for_status()
-            txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            m = re.search(r"\{.*\}", txt, re.DOTALL)
-            parsed = json.loads(m.group(0) if m else txt)
+            parsed = _call_gemini_json(session, api_key, prompt, sheet_jpg) or {}
             keep_nums = parsed.get("keep") or []
             hero_num = parsed.get("hero")
             for num in keep_nums:
@@ -224,13 +266,65 @@ def _refine_with_gemini_art_director(
                         rec["ai_score"] = float(rec.get("ai_score") or 80.0) + 25.0
                     chosen.append(rec)
         except Exception as exc:
-            log.warning("Planche Gemini ignorée (%s), repli sur les meilleures CLIP du lot", exc)
+            log.warning("Planche Gemini ignorée (%s), repli sur meilleures CLIP du lot", exc)
             fallback = sorted(batch, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True)[:per_sheet_max]
             chosen.extend(fallback)
 
-    log.info("Directeur Artistique Gemini Vision : %d -> %d photos retenues", len(shortlist), len(chosen))
+    log.info("Directeur Artistique Gemini Vision : %d -> %d photos retenues (+ %d favoris)", len(shortlist), len(chosen) - len(pinned_favs), len(pinned_favs))
     chosen.sort(key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
     return chosen[:target_count]
+
+
+def generate_chapter_editorials_gemini(
+    country_name: str,
+    chapters: list[tuple[str, list[dict[str, Any]]]],
+    img_map: dict[int, Path],
+    step_descriptions: dict[str, str] | None = None,
+    api_key: str | None = None,
+) -> dict[str, dict[str, str]]:
+    """Rédige un sous-titre, une intro de 2-3 phrases et une légende Hero pour chaque chapitre via Gemini 2.5 Flash."""
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        return {}
+
+    step_descriptions = step_descriptions or {}
+    session = requests.Session()
+    editorials: dict[str, dict[str, str]] = {}
+
+    for ch_title, ch_rows in chapters:
+        if len(ch_rows) < 4:
+            continue
+        sample_rows = _evenly_spaced(ch_rows, 6)
+        paths = [img_map[int(r["fileid"])] for r in sample_rows if int(r["fileid"]) in img_map]
+        if not paths:
+            continue
+        sheet = _build_contact_sheet(paths, cols=3, rows=2, cell=220)
+        place_key = (ch_rows[0].get("step_name") or ch_rows[0].get("city_name") or "").strip().casefold()
+        polar_note = step_descriptions.get(place_key, "")
+        prompt = (
+            f"Tu es rédacteur d'un beau livre photo de voyage (style National Geographic, sobre et chaleureux). "
+            f"Pays : {country_name}. Chapitre : {ch_title}. "
+            + (f"Note du voyageur : « {polar_note[:300]} ». " if polar_note else "")
+            + "Voici 6 photos de ce chapitre. Rédige en français :\n"
+            "- subtitle : un sous-titre évocateur de 4 à 8 mots\n"
+            "- intro : un court chapeau de 2 phrases élégantes, authentiques et sobres (max 220 caractères)\n"
+            "- hero_caption : une légende poétique courte (4 à 9 mots) pour la photo principale\n"
+            "Réponds UNIQUEMENT en JSON strict : {\"subtitle\": \"...\", \"intro\": \"...\", \"hero_caption\": \"...\"}"
+        )
+        try:
+            res = _call_gemini_json(session, key, prompt, sheet)
+            if res and (res.get("intro") or res.get("subtitle")):
+                editorials[ch_title] = {
+                    "subtitle": str(res.get("subtitle") or "").strip()[:90],
+                    "intro": str(res.get("intro") or "").strip()[:260],
+                    "hero_caption": str(res.get("hero_caption") or "").strip()[:90],
+                }
+        except Exception as exc:
+            log.warning("Rédaction Gemini ignorée pour %s : %s", ch_title, exc)
+
+    if editorials:
+        log.info("Rédaction éditoriale Gemini générée pour %d chapitre(s)", len(editorials))
+    return editorials
 
 
 def curate_country_photos_ai(
@@ -240,28 +334,48 @@ def curate_country_photos_ai(
     publink_code: str | None = None,
     max_candidates_for_clip: int = 1600,
     max_cosine_in_chapter: float = 0.84,
+    highlights: list[dict[str, Any]] | None = None,
+    favorite_names: set[str] | None = None,
     image_embedder: Callable[[list[Path]], np.ndarray] | None = None,
     text_embedder: Callable[[list[str]], np.ndarray] | None = None,
     thumb_fetcher: Callable[[list[dict[str, Any]], Path], dict[int, Path]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Sélectionne les meilleures photos d'un pays (sans biais Laplacien + CLIP strict + Gemini optionnel)."""
+    """Sélectionne les meilleures photos d'un pays (Moments Clés + Favoris + CLIP strict + Gemini)."""
     eligible = [r for r in country_rows if r.get("kept") == 1 and r.get("dest_fileid")]
     if len(eligible) <= target_count:
         return sorted(eligible, key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
 
-    # 1. Pré-sélection CHRONOLOGIQUE ÉQUITABLE (fini le biais Laplacien qui jetait couchers de soleil & portraits !)
+    fav_names_low = {n.strip().casefold() for n in (favorite_names or set()) if n.strip()}
+    favorite_ids: set[int] = set()
+    for r in eligible:
+        cand_names = {
+            str(r.get("dest_name") or "").casefold(),
+            str(r.get("target_name") or "").casefold(),
+            str(r.get("name") or "").casefold(),
+            str(r.get("dest_fileid") or ""),
+        }
+        if cand_names & fav_names_low:
+            favorite_ids.add(int(r["fileid"]))
+
+    # 1. Pré-sélection chronologique équitable (+ TOUS les favoris et TOUTES les photos des moments clés !)
     by_ch: dict[str, list[dict[str, Any]]] = {}
     for r in eligible:
-        by_ch.setdefault(_chapter_key(r), []).append(r)
+        by_ch.setdefault(_chapter_key(r, highlights), []).append(r)
 
     weights = {ch: math.sqrt(len(items)) for ch, items in by_ch.items()}
     total_w = sum(weights.values()) or 1.0
 
-    pool_rows: list[dict[str, Any]] = []
+    pool_by_id: dict[int, dict[str, Any]] = {}
     for ch, items in by_ch.items():
-        ch_cap = max(12, int(round(max_candidates_for_clip * weights[ch] / total_w)))
+        is_hl_ch = ch.startswith("★ ")
+        ch_cap = len(items) if is_hl_ch else max(12, int(round(max_candidates_for_clip * weights[ch] / total_w)))
         ordered = sorted(items, key=lambda x: (x.get("taken_at") or "9999", int(x["fileid"])))
-        pool_rows.extend(_evenly_spaced(ordered, ch_cap))
+        for r in _evenly_spaced(ordered, ch_cap):
+            pool_by_id[int(r["fileid"])] = r
+    for r in eligible:
+        if int(r["fileid"]) in favorite_ids:
+            pool_by_id[int(r["fileid"])] = r
+    pool_rows = list(pool_by_id.values())
 
     # 2. Scoring esthétique CLIP + embeddings 512D + option Directeur Artistique Gemini Vision
     ai_scores: dict[int, float] = {}
@@ -294,21 +408,22 @@ def curate_country_photos_ai(
                     span = max(1e-5, hi - lo)
                     for idx, r in enumerate(valid_rows):
                         fid = int(r["fileid"])
-                        # Élimination réelle des photos "inutiles" (négatif dominant)
-                        if neg_sim[idx] > pos_sim[idx] - 0.01:
+                        is_protected = (fid in favorite_ids) or (match_highlight(r, highlights) is not None)
+                        if not is_protected and neg_sim[idx] > pos_sim[idx] - 0.01:
                             rejected_by_ai.add(fid)
                         norm_ai = float(np.clip((raw_margin[idx] - lo) / span, 0.0, 1.0)) * 100.0
                         tech = float(r.get("quality_score") or 50.0)
-                        ai_scores[fid] = round(0.80 * norm_ai + 0.20 * tech, 2)
+                        fav_bonus = 40.0 if fid in favorite_ids else 0.0
+                        ai_scores[fid] = round(0.80 * norm_ai + 0.20 * tech + fav_bonus, 2)
                         img_vecs[fid] = ivecs[idx]
 
                     log.info(
-                        "Curation IA CLIP sur %d photos (%d écartées comme non-éditoriales)",
+                        "Curation IA CLIP sur %d photos (%d écartées, %d favoris protégés)",
                         len(valid_rows),
                         len(rejected_by_ai),
+                        len(favorite_ids),
                     )
 
-                    # Sélection diversifiée MMR (2x target si Gemini actif, sinon 1x target)
                     mmr_target = int(target_count * 2.0) if gemini_key else target_count
                     selected_mmr = _select_diverse_by_chapter(
                         pool_rows,
@@ -319,10 +434,15 @@ def curate_country_photos_ai(
                         img_vecs,
                         mmr_target,
                         max_cosine_in_chapter,
+                        highlights=highlights,
+                        favorite_ids=favorite_ids,
                     )
 
                     if gemini_key and len(selected_mmr) > target_count:
-                        return _refine_with_gemini_art_director(selected_mmr, tmap, target_count, gemini_key)
+                        return _refine_with_gemini_art_director(
+                            selected_mmr, tmap, target_count, gemini_key,
+                            highlights=highlights, favorite_ids=favorite_ids,
+                        )
                     return selected_mmr[:target_count]
         except ImportError:
             log.info("fastembed indisponible : repli sur le score technique")
@@ -330,7 +450,8 @@ def curate_country_photos_ai(
             log.warning("Curation IA CLIP indisponible (%s), repli sur score technique", exc)
 
     return _select_diverse_by_chapter(
-        pool_rows, weights, total_w, ai_scores, rejected_by_ai, img_vecs, target_count, max_cosine_in_chapter
+        pool_rows, weights, total_w, ai_scores, rejected_by_ai, img_vecs, target_count, max_cosine_in_chapter,
+        highlights=highlights, favorite_ids=favorite_ids,
     )
 
 
@@ -343,25 +464,39 @@ def _select_diverse_by_chapter(
     img_vecs: dict[int, np.ndarray],
     target_count: int,
     max_cosine_in_chapter: float,
+    highlights: list[dict[str, Any]] | None = None,
+    favorite_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    # Filtrer d'abord les photos rejetées par l'IA (zéro remplissage inutile !)
-    clean_pool = [r for r in pool_rows if int(r["fileid"]) not in rejected_by_ai]
+    favorite_ids = favorite_ids or set()
+    clean_pool = [r for r in pool_rows if int(r["fileid"]) not in rejected_by_ai or int(r["fileid"]) in favorite_ids]
     if len(clean_pool) < max(20, target_count // 3):
         clean_pool = pool_rows
 
     pool_by_ch: dict[str, list[dict[str, Any]]] = {}
     for r in clean_pool:
-        pool_by_ch.setdefault(_chapter_key(r), []).append(r)
+        pool_by_ch.setdefault(_chapter_key(r, highlights), []).append(r)
 
+    # Quotas garantis pour les chapitres Moments Clés (`min_photos`) et les ★ Favoris
     quotas: dict[str, int] = {}
+    min_floors: dict[str, int] = {}
     for ch, items in pool_by_ch.items():
+        fav_in_ch = sum(1 for r in items if int(r["fileid"]) in favorite_ids)
+        hl_min = 0
+        for r in items:
+            hl = match_highlight(r, highlights)
+            if hl is not None:
+                hl_min = max(hl_min, int(hl.get("min_photos") or 10))
+        floor_q = min(len(items), max(2, fav_in_ch, hl_min))
+        min_floors[ch] = floor_q
         w = weights.get(ch, math.sqrt(len(items)))
-        q = max(2, int(round(target_count * w / max(1e-5, total_w))))
+        q = max(floor_q, int(round(target_count * w / max(1e-5, total_w))))
         quotas[ch] = min(len(items), q)
+
     while sum(quotas.values()) > target_count:
-        biggest = max(quotas, key=lambda c: quotas[c])
-        if quotas[biggest] <= 2:
+        reducible = [c for c in quotas if quotas[c] > min_floors[c]]
+        if not reducible:
             break
+        biggest = max(reducible, key=lambda c: quotas[c])
         quotas[biggest] -= 1
     while sum(quotas.values()) < target_count:
         growable = [c for c, items in pool_by_ch.items() if quotas[c] < len(items)]
@@ -375,7 +510,10 @@ def _select_diverse_by_chapter(
         quota = quotas[ch]
         ranked = sorted(
             items,
-            key=lambda r: ai_scores.get(int(r["fileid"]), float(r.get("quality_score") or 0.0)),
+            key=lambda r: (
+                1 if int(r["fileid"]) in favorite_ids else 0,
+                ai_scores.get(int(r["fileid"]), float(r.get("quality_score") or 0.0)),
+            ),
             reverse=True,
         )
         chosen: list[dict[str, Any]] = []
@@ -383,8 +521,22 @@ def _select_diverse_by_chapter(
         chosen_ids: set[int] = set()
         day_counts: Counter[str] = Counter()
         unique_days = max(1, len({(r.get("taken_at") or "")[:10] for r in items}))
-        soft_day_cap = max(3, int(math.ceil(quota / unique_days * 1.5)))
+        is_hl_ch = ch.startswith("★ ")
+        soft_day_cap = quota if is_hl_ch else max(3, int(math.ceil(quota / unique_days * 1.5)))
 
+        # 1. Toujours inclure en priorité les ★ Favoris du chapitre
+        for r in ranked:
+            fid = int(r["fileid"])
+            if fid in favorite_ids and fid not in chosen_ids:
+                r_copy = dict(r)
+                r_copy["is_favorite"] = True
+                r_copy["ai_score"] = ai_scores.get(fid, float(r.get("quality_score") or 0.0)) + 40.0
+                chosen.append(r_copy)
+                chosen_ids.add(fid)
+                if fid in img_vecs:
+                    chosen_vecs.append(img_vecs[fid])
+
+        # 2. Compléter le quota avec diversité sémantique MMR
         for sim_limit, enforce_day in ((max_cosine_in_chapter, True), (0.91, False)):
             for r in ranked:
                 if len(chosen) >= quota:
@@ -411,4 +563,4 @@ def _select_diverse_by_chapter(
         selected.extend(chosen)
 
     selected.sort(key=lambda r: (r.get("taken_at") or "9999", r.get("step_name") or r.get("city_name") or "", int(r["fileid"])))
-    return selected[:target_count]
+    return selected[: max(target_count, len(favorite_ids))]

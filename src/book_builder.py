@@ -13,15 +13,20 @@ Fonctionnalités :
 
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import re
 import tempfile
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import requests
+import yaml
 from PIL import Image, ImageOps
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -29,7 +34,7 @@ from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdf_canvas
 
-from .ai_curator import curate_country_photos_ai
+from .ai_curator import curate_country_photos_ai, generate_chapter_editorials_gemini, match_highlight
 from .db import StateDB
 from .geo import GeoEngine, get_geo_engine, normalize_text
 from .map_renderer import render_country_map_hd
@@ -83,10 +88,83 @@ def _is_landscape(row: dict[str, Any]) -> bool:
     return (row.get("width") or 0) >= (row.get("height") or 0)
 
 
-def _chapter_label(row: dict[str, Any]) -> str:
+def _chapter_label(row: dict[str, Any], highlights: list[dict[str, Any]] | None = None) -> str:
+    hl = match_highlight(row, highlights)
+    if hl is not None:
+        d_fr = _format_date_fr(row.get("taken_at"))
+        title = str(hl.get("title") or "Moment clé").strip()
+        return f"★ {d_fr} — {title}" if d_fr else f"★ {title}"
     place = row.get("step_name") or row.get("city_name") or "Découvertes"
     ym = (row.get("taken_at") or "")[:7] if row.get("taken_source") in ("exif", "filename") else ""
     return f"{ym} · {place}" if ym else str(place)
+
+
+def _color_harmony_key(img_path: Path | None) -> tuple[int, float]:
+    """Signature colorimétrique simple (famille de teinte chaude/froide + luminosité) pour harmoniser les pages."""
+    if img_path is None or not img_path.exists():
+        return (0, 0.5)
+    try:
+        with Image.open(img_path) as im:
+            small = im.convert("HSV").resize((24, 24), Image.Resampling.BILINEAR)
+            arr = np.asarray(small, dtype=np.float32)
+            # Teinte moyenne pondérée par la saturation (évite que le gris/blanc domine)
+            h = arr[:, :, 0] / 255.0
+            s = arr[:, :, 1] / 255.0
+            v = arr[:, :, 2] / 255.0
+            mean_s = float(np.mean(s))
+            mean_v = float(np.mean(v))
+            if mean_s < 0.14:
+                bucket = 0  # Tons neutres / noir & blanc / pierre
+            else:
+                dom_h = float(np.sum(h * s) / max(1e-5, float(np.sum(s))))
+                # 1 = tons chauds/or/coucher de soleil, 2 = verts/nature, 3 = bleus/mer/ciel
+                if dom_h < 0.18 or dom_h > 0.85:
+                    bucket = 1
+                elif dom_h < 0.48:
+                    bucket = 2
+                else:
+                    bucket = 3
+            return (bucket, round(mean_v, 2))
+    except Exception:
+        return (0, 0.5)
+
+
+def _order_chapter_by_scene_and_color(ch_rows: list[dict[str, Any]], img_map: dict[int, Path]) -> list[dict[str, Any]]:
+    """Regroupe les photos d'un chapitre en scènes (< 45 min) et harmonise les teintes sur chaque page."""
+    if len(ch_rows) <= 2:
+        return list(ch_rows)
+
+    def _ts(r: dict[str, Any]) -> float | None:
+        t = r.get("taken_at")
+        if not t or r.get("taken_source") not in ("exif", "filename"):
+            return None
+        try:
+            return datetime.fromisoformat(t).timestamp()
+        except ValueError:
+            return None
+
+    ordered = sorted(ch_rows, key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
+    scenes: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    prev_ts: float | None = None
+    for r in ordered:
+        ts = _ts(r)
+        if cur and ts is not None and prev_ts is not None and abs(ts - prev_ts) > 2700.0:
+            scenes.append(cur)
+            cur = []
+        cur.append(r)
+        if ts is not None:
+            prev_ts = ts
+    if cur:
+        scenes.append(cur)
+
+    # Dans chaque scène, regrouper par harmonie de couleurs (chaud ensemble, mer ensemble, forêt ensemble)
+    result: list[dict[str, Any]] = []
+    for sc in scenes:
+        if len(sc) >= 3:
+            sc.sort(key=lambda r: (_color_harmony_key(img_map.get(int(r["fileid"]))), r.get("taken_at") or ""))
+        result.extend(sc)
+    return result
 
 
 def select_best_photos_for_country(
@@ -94,13 +172,17 @@ def select_best_photos_for_country(
     target_count: int = 180,
     pcloud_host: str = "https://eapi.pcloud.com",
     publink_code: str | None = None,
+    highlights: list[dict[str, Any]] | None = None,
+    favorite_names: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Sélection éditoriale IA (CLIP esthétique + diversité sémantique) avec repli propre."""
+    """Sélection éditoriale IA (Moments Clés + Favoris + CLIP + Gemini) avec repli propre."""
     return curate_country_photos_ai(
         country_rows=country_rows,
         target_count=target_count,
         pcloud_host=pcloud_host,
         publink_code=publink_code,
+        highlights=highlights,
+        favorite_names=favorite_names,
     )
 
 
@@ -401,6 +483,7 @@ def build_country_pdf(
     step_descriptions: dict[str, str] | None = None,
     polarsteps_steps: list[dict[str, Any]] | None = None,
     polarsteps_trace: list[tuple[float, float]] | None = None,
+    highlights: list[dict[str, Any]] | None = None,
     offline_map: bool = False,
 ) -> int:
     """Construit le Livre Photo PDF Édition Galerie Sombre et renvoie le nombre de pages."""
@@ -412,12 +495,23 @@ def build_country_pdf(
     chapters: list[tuple[str, list[dict[str, Any]]]] = []
     cur_label: str | None = None
     for r in rows:
-        lbl = _chapter_label(r)
+        lbl = _chapter_label(r, highlights)
         if lbl != cur_label:
             chapters.append((lbl, [r]))
             cur_label = lbl
         else:
             chapters[-1][1].append(r)
+
+    # Harmonie visuelle (scènes & palette de couleurs) au sein de chaque chapitre
+    chapters = [(title, _order_chapter_by_scene_and_color(items, img_map)) for title, items in chapters]
+
+    # Rédaction éditoriale IA (si GEMINI_API_KEY est configuré)
+    editorials = generate_chapter_editorials_gemini(
+        country_name=country_name,
+        chapters=chapters,
+        img_map=img_map,
+        step_descriptions=step_descriptions,
+    )
 
     landscapes = [r for r in rows if _is_landscape(r)]
     cover_row = max(
@@ -454,37 +548,52 @@ def build_country_pdf(
     gap = 5.5 * mm
 
     for ch_idx, (ch_title, ch_rows) in enumerate(chapters, start=1):
-        # Ouverture de chapitre immersive plein cadre pour les chapitres >= 5 photos
-        if len(ch_rows) >= 5:
+        is_special_hl = ch_title.startswith("★ ")
+        # Ouverture de chapitre immersive plein cadre pour les chapitres >= 5 photos ou Moments Clés
+        if len(ch_rows) >= 5 or is_special_hl:
             hero_idx = max(
-                range(min(6, len(ch_rows))),
-                key=lambda i: (1 if _is_landscape(ch_rows[i]) else 0, float(ch_rows[i].get("ai_score") or ch_rows[i].get("quality_score") or 0.0)),
+                range(min(8, len(ch_rows))),
+                key=lambda i: (
+                    1 if ch_rows[i].get("is_favorite") else 0,
+                    1 if _is_landscape(ch_rows[i]) else 0,
+                    float(ch_rows[i].get("ai_score") or ch_rows[i].get("quality_score") or 0.0),
+                ),
             )
             hero = ch_rows.pop(hero_idx)
+            ed = editorials.get(ch_title) or {}
 
             c.setFillColor(COL_BG)
             c.rect(0, 0, PAGE_W, PAGE_H, stroke=0, fill=1)
             _draw_image_cover(c, img_map[int(hero["fileid"])], 0, 0, PAGE_W, PAGE_H)
-            _draw_gradient_band(c, 0, 66 * mm, max_alpha=0.90, steps=18)
+            _draw_gradient_band(c, 0, 76 * mm, max_alpha=0.92, steps=20)
 
             c.saveState()
             c.setFillColor(COL_GOLD)
             c.setFont("Helvetica-Bold", 9)
-            c.drawString(18 * mm, 38 * mm, f"CHAPITRE {ch_idx:02d}")
-            c.setFillColor(colors.white)
-            c.setFont("Times-Bold", 28)
-            c.drawString(18 * mm, 24 * mm, ch_title[:50])
+            tag_line = f"MOMENT CLÉ  ·  CHAPITRE {ch_idx:02d}" if is_special_hl else f"CHAPITRE {ch_idx:02d}"
+            if ed.get("subtitle"):
+                tag_line += f"  —  {ed['subtitle'].upper()}"
+            c.drawString(18 * mm, 44 * mm, tag_line[:85])
 
-            # Citation Polarsteps si disponible pour cette étape
+            c.setFillColor(colors.white)
+            c.setFont("Times-Bold", 27)
+            c.drawString(18 * mm, 30 * mm, ch_title.replace("★ ", "")[:52])
+
+            # Texte d'introduction IA Gemini (prioritaire) ou note Polarsteps
             place_key = (hero.get("step_name") or hero.get("city_name") or "").strip().casefold()
-            desc = step_descriptions.get(place_key, "")
-            if desc:
-                c.setFillColor(colors.HexColor("#CBD5E1"))
+            intro_text = ed.get("intro") or step_descriptions.get(place_key, "")
+            if intro_text:
+                c.setFillColor(colors.HexColor("#E2E8F0"))
                 c.setFont("Times-Italic", 10.5)
-                y_d = 15.5 * mm
-                for line in _wrap_text(desc, max_chars=95, max_lines=2):
-                    c.drawString(18 * mm, y_d, f"« {line} »")
-                    y_d -= 4.5 * mm
+                y_d = 20 * mm
+                for line in _wrap_text(intro_text, max_chars=96, max_lines=2):
+                    c.drawString(18 * mm, y_d, f"« {line} »" if not ed.get("intro") else line)
+                    y_d -= 4.8 * mm
+
+            if ed.get("hero_caption"):
+                c.setFillColor(COL_GOLD)
+                c.setFont("Helvetica", 8)
+                c.drawRightString(PAGE_W - 16 * mm, 10 * mm, ed["hero_caption"][:70])
             c.restoreState()
             c.showPage()
             page_num += 1
@@ -497,7 +606,8 @@ def build_country_pdf(
             rem = n - idx
             _draw_page_chrome(c, country_name, ch_title, page_num)
 
-            if rem == 1:
+            # Si la photo courante est un ★ Favori paysage, on lui offre une pleine page cinéma !
+            if rem == 1 or (ch_rows[idx].get("is_favorite") and _is_landscape(ch_rows[idx])):
                 r0 = ch_rows[idx]
                 _draw_image_fit(c, img_map[int(r0["fileid"])], margin_x, bot_y, usable_w, usable_h, caption=_caption_for(r0))
                 idx += 1
@@ -571,6 +681,42 @@ def _ascii_slug(name: str, fallback: str = "Pays") -> str:
     return cleaned[:60] or fallback
 
 
+def _load_pcloud_favorites(pc: PCloudClient, work_dir: str) -> set[str]:
+    """Lit les ★ Favoris exportés depuis la page web (/_Tri_Polarsteps_Bot/_bot/selection-album-photo.csv)."""
+    raw = pc.download_bytes(work_dir, "selection-album-photo.csv")
+    if not raw:
+        return set()
+    favs: set[str] = set()
+    try:
+        text = raw.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text), delimiter=";")
+        for row in reader:
+            fname = (row.get("Fichier") or "").strip()
+            if fname:
+                favs.add(fname)
+    except Exception as exc:
+        log.warning("Lecture des favoris CSV ignorée (%s)", exc)
+    if favs:
+        log.info("★ %d photo(s) favorite(s) chargée(s) depuis pCloud", len(favs))
+    return favs
+
+
+def _load_pcloud_highlights(pc: PCloudClient, work_dir: str, cfg_highlights: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Fusionne les moments clés de config.yaml avec un éventuel moments_cles.yaml sur pCloud."""
+    merged = list(cfg_highlights or [])
+    raw = pc.download_bytes(work_dir, "moments_cles.yaml")
+    if raw:
+        try:
+            extra = yaml.safe_load(raw.decode("utf-8", errors="replace"))
+            if isinstance(extra, list):
+                merged.extend(extra)
+            elif isinstance(extra, dict) and isinstance(extra.get("book_highlights"), list):
+                merged.extend(extra["book_highlights"])
+        except Exception as exc:
+            log.warning("Lecture de moments_cles.yaml ignorée (%s)", exc)
+    return merged
+
+
 def build_books_for_countries(
     db: StateDB,
     pc: PCloudClient,
@@ -580,12 +726,17 @@ def build_books_for_countries(
     geo: GeoEngine | None = None,
     image_fetcher: Callable[[list[dict[str, Any]], Path], dict[int, Path]] | None = None,
     offline_map: bool = False,
+    highlights: list[dict[str, Any]] | None = None,
+    work_dir: str = "/_Tri_Polarsteps_Bot/_bot",
 ) -> list[dict[str, Any]]:
     """Génère le dossier Best-of + le Livre Photo PDF Galerie Sombre pour chaque pays."""
     geo = geo or get_geo_engine()
     publink_code = db.get_meta("pcloud_publink_code")
     if not publink_code and image_fetcher is None:
         raise RuntimeError("Aucun lien public Albums_V2 disponible pour télécharger les images du livre.")
+
+    active_highlights = _load_pcloud_highlights(pc, work_dir, highlights)
+    favorite_names = _load_pcloud_favorites(pc, work_dir)
 
     # Textes/récits + étapes + trace Polarsteps pour des cartes et chapitres 100 % fidèles
     all_steps = [dict(st) for st in db.get_steps()]
@@ -625,6 +776,8 @@ def build_books_for_countries(
             target_count=target_per_country,
             pcloud_host=pcloud_host,
             publink_code=publink_code if image_fetcher is None else None,
+            highlights=active_highlights,
+            favorite_names=favorite_names,
         )
         log.info("Livre Photo Pro %s : %d photo(s) sélectionnée(s) par IA sur %d", cname, len(selected), len(crows))
 
@@ -693,6 +846,7 @@ def build_books_for_countries(
                 step_descriptions=step_descriptions,
                 polarsteps_steps=country_steps,
                 polarsteps_trace=country_trace,
+                highlights=active_highlights,
                 offline_map=offline_map,
             )
             pdf_size_mb = 0.0

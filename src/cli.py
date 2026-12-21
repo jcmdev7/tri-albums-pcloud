@@ -62,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
                 pcloud_host=host,
                 target_per_country=max(10, int(args.photos_per_country)),
                 only_country=args.country.strip() or None,
+                highlights=cfg.get("book_highlights"),
+                work_dir=cfg["work_dir"],
             )
             for item in res:
                 print(

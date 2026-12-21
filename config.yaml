@@ -47,3 +47,10 @@ runtime:
   max_runtime_minutes: 280
   flush_every_files: 60
   flush_every_seconds: 300
+
+# Dates & moments clés garantis dans les Livres Photo Pro
+# (Format "AAAA-MM-JJ" pour une date précise, ou "MM-JJ" pour une date anniversaire)
+book_highlights:
+  - date: "07-07"
+    title: "Anniversaire de mon fils"
+    min_photos: 10

@@ -81,6 +81,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
     runtime.setdefault("flush_every_files", 60)
     runtime.setdefault("flush_every_seconds", 300)
 
+    cfg.setdefault("book_highlights", [])
+
     return cfg
 
 

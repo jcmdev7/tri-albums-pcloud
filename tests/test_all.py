@@ -669,6 +669,41 @@ class TestBookBuilderPro(unittest.TestCase):
         chosen_ids = {int(r["fileid"]) for r in chosen}
         self.assertEqual(chosen_ids, {1, 2, 3, 4})
 
+    def test_highlights_7_july_and_favorites_are_guaranteed(self):
+        from src.ai_curator import curate_country_photos_ai
+
+        rows = []
+        # 10 photos d'un jour normal (10 juillet) + 6 photos du 7 juillet (Anniversaire)
+        for i in range(1, 11):
+            rows.append({
+                "fileid": i, "dest_fileid": 7000 + i, "dest_name": f"2023-07-10_{i:04d}.jpg",
+                "kept": 1, "country_code": "ID", "country_name": "Indonésie", "city_name": "Ubud",
+                "taken_at": f"2023-07-10T10:{i:02d}:00+00:00", "taken_source": "exif",
+                "quality_score": 90.0, "megapixels": 12.0,
+            })
+        for i in range(11, 17):
+            rows.append({
+                "fileid": i, "dest_fileid": 7000 + i, "dest_name": f"2023-07-07_{i:04d}.jpg",
+                "kept": 1, "country_code": "ID", "country_name": "Indonésie", "city_name": "Ubud",
+                "taken_at": f"2023-07-07T18:{i:02d}:00+00:00", "taken_source": "exif",
+                "quality_score": 55.0, "megapixels": 12.0,
+            })
+
+        highlights = [{"date": "07-07", "title": "Anniversaire de mon fils", "min_photos": 6}]
+        chosen = curate_country_photos_ai(
+            rows,
+            target_count=10,
+            highlights=highlights,
+            favorite_names={"2023-07-10_0003.jpg"},
+        )
+        chosen_ids = {int(r["fileid"]) for r in chosen}
+        # Toutes les 6 photos du 7 juillet sont garanties + le favori #3
+        for bday_id in range(11, 17):
+            self.assertIn(bday_id, chosen_ids)
+        self.assertIn(3, chosen_ids)
+        fav_row = next(r for r in chosen if int(r["fileid"]) == 3)
+        self.assertTrue(fav_row.get("is_favorite"))
+
 
 if __name__ == "__main__":
     unittest.main()
