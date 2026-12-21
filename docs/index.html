@@ -651,10 +651,18 @@ function renderMap() {
     }
   });
 
-  // 2. Étapes Polarsteps (liste latérale + marqueurs)
-  const steps = (vaultData.steps || []).filter(s =>
+  // 2. Étapes Polarsteps (dédupliquées par voyage + nom + jour, liste latérale + marqueurs)
+  const rawSteps = (vaultData.steps || []).filter(s =>
     (!tripFilter || s.trip === tripFilter) && (!countryFilter || s.country === countryFilter)
   );
+  const seenStepKeys = new Set();
+  const steps = [];
+  for (const s of rawSteps) {
+    const key = `${s.trip || ""}|${(s.name || "").trim().toLowerCase()}|${s.start || ""}`;
+    if (seenStepKeys.has(key)) continue;
+    seenStepKeys.add(key);
+    steps.push(s);
+  }
   const stepListEl = document.getElementById("step-list");
   if (steps.length) {
     stepListEl.innerHTML = steps.map((s, idx) => `

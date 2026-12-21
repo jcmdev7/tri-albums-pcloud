@@ -262,6 +262,19 @@ class TestPolarstepsAndResolver(unittest.TestCase):
         self.assertEqual(dec.source, "unknown")
         self.assertEqual(build_album_rel_dir(dec.country_name, dec.city_name, dec.step_name, None, "pcloud"), "_A_verifier/Sans_date")
 
+    def test_polarsteps_deduplicates_same_day_same_step(self):
+        trip_json = json.dumps({
+            "id": 99,
+            "name": "Un tour d'Asie et +",
+            "all_steps": [
+                {"id": 1, "display_name": "Nong Prue Subdistrict", "start_time": 1675746000, "location": {"lat": 13.69, "lon": 100.75, "country_code": "TH"}},
+                {"id": 2, "display_name": "Nong Prue Subdistrict", "start_time": 1675760400, "location": {"lat": 13.69, "lon": 100.75, "country_code": "TH"}},
+            ],
+        }).encode("utf-8")
+        tl = parse_polarsteps_documents([("/polar/asie/trip.json", trip_json)])
+        self.assertEqual(len(tl.steps), 1)
+        self.assertEqual(tl.steps[0].name, "Nong Prue Subdistrict")
+
 
 class TestEndToEndPipeline(unittest.TestCase):
     def test_full_pipeline_with_resume_and_idempotence(self):

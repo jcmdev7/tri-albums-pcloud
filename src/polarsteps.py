@@ -151,6 +151,26 @@ class PolarstepsTimeline:
         self.trace = dedup_trace
         self._trace_ts = [p.ts for p in self.trace]
 
+        # Déduplication des étapes jumelles (même voyage, même nom, même jour -> ex. 2 posts Polarsteps au même endroit)
+        merged_steps: dict[tuple[str, str, str], Step] = {}
+        for s in self.steps:
+            key = (
+                s.trip_id,
+                re.sub(r"\s+", " ", s.name.strip().casefold()),
+                s.start_at.date().isoformat(),
+            )
+            if key not in merged_steps:
+                merged_steps[key] = s
+            else:
+                prev = merged_steps[key]
+                prev.start_at = min(prev.start_at, s.start_at)
+                prev.end_at = max(prev.end_at, s.end_at)
+                if len(s.description) > len(prev.description):
+                    prev.description = s.description
+                if prev.lat is None and s.lat is not None:
+                    prev.lat, prev.lon = s.lat, s.lon
+        self.steps = sorted(merged_steps.values(), key=lambda s: s.start_at)
+
         # Calcul automatique de end_at d'une étape si non fourni (borné par l'étape suivante du même voyage)
         by_trip: dict[str, list[Step]] = {}
         for s in self.steps:
