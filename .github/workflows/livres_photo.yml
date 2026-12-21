@@ -36,6 +36,7 @@ jobs:
         env:
           PCLOUD_TOKEN: ${{ secrets.PCLOUD_TOKEN }}
           PCLOUD_HOST: ${{ vars.PCLOUD_HOST }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CONFIG_PATH: config.yaml
         run: |
           python -m src.cli build-books \

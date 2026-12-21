@@ -82,7 +82,7 @@ def _is_landscape(row: dict[str, Any]) -> bool:
 
 
 def _chapter_label(row: dict[str, Any]) -> str:
-    place = row.get("city_name") or row.get("step_name") or "Découvertes"
+    place = row.get("step_name") or row.get("city_name") or "Découvertes"
     ym = (row.get("taken_at") or "")[:7] if row.get("taken_source") in ("exif", "filename") else ""
     return f"{ym} · {place}" if ym else str(place)
 
@@ -397,6 +397,8 @@ def build_country_pdf(
     output_pdf: Path,
     geo: GeoEngine | None = None,
     step_descriptions: dict[str, str] | None = None,
+    polarsteps_steps: list[dict[str, Any]] | None = None,
+    polarsteps_trace: list[tuple[float, float]] | None = None,
     offline_map: bool = False,
 ) -> int:
     """Construit le Livre Photo PDF Édition Galerie Sombre et renvoie le nombre de pages."""
@@ -429,10 +431,16 @@ def build_country_pdf(
     # Page 1 : Couverture cinéma plein cadre
     _draw_cover_page(c, country_name, period_str, img_map.get(int(cover_row["fileid"])), len(rows), len(chapters))
 
-    # Page 2 : Vraie carte HD Esri + légende numérotée ultra-lisible
+    # Page 2 : Vraie carte HD Satellite Pur + vraie trace & étapes Polarsteps + légende numérotée
     with tempfile.TemporaryDirectory(prefix="map_hd_") as mtmp:
         map_png = Path(mtmp) / "map_hd.png"
-        stops = render_country_map_hd(rows, map_png, offline_fallback=offline_map)
+        stops = render_country_map_hd(
+            rows,
+            map_png,
+            polarsteps_steps=polarsteps_steps,
+            polarsteps_trace=polarsteps_trace,
+            offline_fallback=offline_map,
+        )
         _draw_map_and_itinerary_page(c, country_name, map_png, stops, chapters)
 
     page_num = 3
@@ -569,11 +577,13 @@ def build_books_for_countries(
     if not publink_code and image_fetcher is None:
         raise RuntimeError("Aucun lien public Albums_V2 disponible pour télécharger les images du livre.")
 
-    # Textes/récits des étapes Polarsteps pour enrichir les ouvertures de chapitres
+    # Textes/récits + étapes + trace Polarsteps pour des cartes et chapitres 100 % fidèles
+    all_steps = [dict(st) for st in db.get_steps()]
+    all_trace = [(float(t["lat"]), float(t["lon"])) for t in db.get_trace()]
     step_descriptions: dict[str, str] = {}
-    for st in db.get_steps():
-        desc = (st["description"] or "").strip()
-        name = (st["name"] or "").strip().casefold()
+    for st in all_steps:
+        desc = (st.get("description") or "").strip()
+        name = (st.get("name") or "").strip().casefold()
         if name and desc and len(desc) > len(step_descriptions.get(name, "")):
             step_descriptions[name] = desc
 
@@ -637,6 +647,30 @@ def build_books_for_countries(
             else:
                 img_map = _download_book_images(selected, pcloud_host, str(publink_code), tmp_dir)
 
+            # Étapes Polarsteps et tronçon de trace GPS correspondant à ce pays
+            country_steps = [
+                st for st in all_steps
+                if (country_code and (st.get("country_code") or "").upper() == str(country_code).upper())
+                or normalize_text(st.get("country_name") or "") == normalize_text(cname)
+            ]
+            ref_coords = [(float(s["lat"]), float(s["lon"])) for s in country_steps if s.get("lat") is not None and s.get("lon") is not None]
+            if not ref_coords:
+                ref_coords = [
+                    (float(r["gps_lat"] or r["loc_lat"]), float(r["gps_lon"] or r["loc_lon"]))
+                    for r in selected
+                    if (r.get("gps_lat") or r.get("loc_lat")) is not None and (r.get("gps_lon") or r.get("loc_lon")) is not None
+                ]
+            country_trace: list[tuple[float, float]] = []
+            if ref_coords and all_trace:
+                min_la = min(p[0] for p in ref_coords) - 1.5
+                max_la = max(p[0] for p in ref_coords) + 1.5
+                min_lo = min(p[1] for p in ref_coords) - 1.5
+                max_lo = max(p[1] for p in ref_coords) + 1.5
+                country_trace = [
+                    (la, lo) for la, lo in all_trace
+                    if min_la <= la <= max_la and min_lo <= lo <= max_lo
+                ]
+
             pdf_name = f"{safe_country}_Livre_Photo.pdf"
             pdf_path = tmp_dir / pdf_name
             pages = build_country_pdf(
@@ -647,6 +681,8 @@ def build_books_for_countries(
                 pdf_path,
                 geo=geo,
                 step_descriptions=step_descriptions,
+                polarsteps_steps=country_steps,
+                polarsteps_trace=country_trace,
                 offline_map=offline_map,
             )
             pdf_size_mb = 0.0

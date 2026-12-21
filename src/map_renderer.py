@@ -1,10 +1,10 @@
-"""Rendu de carte HD (tuiles Esri NatGeo / Street Map) avec tracé doré et pastilles numérotées propres.
+"""Rendu de carte HD Satellite Pur (Esri World Imagery, zéro texte parasite) + vraie trace & étapes Polarsteps.
 
-Garantit une lisibilité parfaite :
-- Vraies tuiles cartographiques HD (zéro clé API).
-- Gestion propre de l'antiméridien (Fidji).
-- Pastilles numérotées (1, 2, 3...) avec anti-chevauchement : aucun texte illisible superposé sur la carte.
-- Renvoie la liste exacte des étapes numérotées pour la légende alignée à côté de la carte.
+Points clés :
+- Fond Satellite Pur HD : aucune étiquette anglaise brouillonne, rendu luxueux sur fond sombre.
+- Utilise en priorité les VRAIES étapes Polarsteps du pays (`db.get_steps()`) et la VRAIE trace GPS (`db.get_trace()`).
+- Les longs sauts (ex. vols intérieurs > 220 km) sont tracés en pointillés fins au lieu d'un gros trait rigide.
+- Pastilles numérotées propres (1, 2, 3...) avec anti-chevauchement -> noms complets alignés à droite.
 """
 
 from __future__ import annotations
@@ -24,8 +24,8 @@ from .geo import haversine_km
 log = logging.getLogger("map_renderer")
 
 TILE_SIZE = 256
-ESRI_NATGEO_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/NatGeo_World_Map/MapServer/tile/{z}/{y}/{x}"
-ESRI_STREET_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"
+ESRI_SATELLITE_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+ESRI_OCEAN_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}"
 
 
 def _latlon_to_world_px(lat: float, lon_unwrapped: float, zoom: int) -> tuple[float, float]:
@@ -43,51 +43,79 @@ def _unwrap_lon(lon: float) -> float:
 
 def extract_numbered_stops(
     selected_rows: list[dict[str, Any]],
+    polarsteps_steps: list[dict[str, Any]] | None = None,
     max_stops: int = 16,
-    merge_km: float = 35.0,
+    merge_km: float = 25.0,
 ) -> list[dict[str, Any]]:
-    """Regroupe les points chronologiques du pays en étapes numérotées propres (1..N)."""
+    """Construit la liste chronologique des étapes numérotées (vraies étapes Polarsteps en priorité)."""
     raw_stops: list[dict[str, Any]] = []
-    for r in selected_rows:
-        lat = r.get("gps_lat") if r.get("gps_lat") is not None else r.get("loc_lat")
-        lon = r.get("gps_lon") if r.get("gps_lon") is not None else r.get("loc_lon")
-        if lat is None or lon is None:
-            continue
-        name = (r.get("city_name") or r.get("step_name") or "").strip()
-        if not name or name == "Autres":
-            continue
-        date_s = (r.get("taken_at") or "")[:10] if r.get("taken_source") in ("exif", "filename") else ""
-        la, lo = float(lat), float(lon)
 
-        # Fusionner si même nom déjà dans la liste ou très proche de l'étape précédente
-        if raw_stops:
-            prev = raw_stops[-1]
-            if prev["name"].casefold() == name.casefold() or haversine_km(prev["lat"], prev["lon"], la, lo) < merge_km:
-                prev["count"] += 1
-                if date_s and (not prev["end_date"] or date_s > prev["end_date"]):
-                    prev["end_date"] = date_s
+    # 1. Priorité absolue : vos vraies étapes Polarsteps de ce pays
+    if polarsteps_steps:
+        for st in sorted(polarsteps_steps, key=lambda x: x.get("start_at") or "9999"):
+            lat, lon = st.get("lat"), st.get("lon")
+            name = (st.get("name") or "").strip()
+            if lat is None or lon is None or not name:
                 continue
+            la, lo = float(lat), float(lon)
+            d_str = (st.get("start_at") or "")[:10]
+            if raw_stops:
+                prev = raw_stops[-1]
+                if prev["name"].casefold() == name.casefold() or haversine_km(prev["lat"], prev["lon"], la, lo) < merge_km:
+                    prev["count"] += 1
+                    if d_str and (not prev["end_date"] or d_str > prev["end_date"]):
+                        prev["end_date"] = d_str
+                    continue
+            if any(s["name"].casefold() == name.casefold() for s in raw_stops):
+                continue
+            raw_stops.append({
+                "name": name,
+                "lat": la,
+                "lon": lo,
+                "lon_u": _unwrap_lon(lo),
+                "start_date": d_str,
+                "end_date": d_str,
+                "count": 1,
+            })
 
-        # Éviter de re-créer un point identique si on repasse au même lieu
-        existing = next((s for s in raw_stops if s["name"].casefold() == name.casefold()), None)
-        if existing is not None:
-            existing["count"] += 1
-            continue
+    # 2. Repli sur les photos sélectionnées si aucune étape Polarsteps n'existe pour ce pays
+    if not raw_stops:
+        for r in selected_rows:
+            lat = r.get("gps_lat") if r.get("gps_lat") is not None else r.get("loc_lat")
+            lon = r.get("gps_lon") if r.get("gps_lon") is not None else r.get("loc_lon")
+            if lat is None or lon is None:
+                continue
+            name = (r.get("step_name") or r.get("city_name") or "").strip()
+            if not name or name == "Autres":
+                continue
+            date_s = (r.get("taken_at") or "")[:10] if r.get("taken_source") in ("exif", "filename") else ""
+            la, lo = float(lat), float(lon)
+            if raw_stops:
+                prev = raw_stops[-1]
+                if prev["name"].casefold() == name.casefold() or haversine_km(prev["lat"], prev["lon"], la, lo) < merge_km:
+                    prev["count"] += 1
+                    if date_s and (not prev["end_date"] or date_s > prev["end_date"]):
+                        prev["end_date"] = date_s
+                    continue
+            if any(s["name"].casefold() == name.casefold() for s in raw_stops):
+                continue
+            raw_stops.append({
+                "name": name,
+                "lat": la,
+                "lon": lo,
+                "lon_u": _unwrap_lon(lo),
+                "start_date": date_s,
+                "end_date": date_s,
+                "count": 1,
+            })
 
-        raw_stops.append({
-            "name": name,
-            "lat": la,
-            "lon": lo,
-            "lon_u": _unwrap_lon(lo),
-            "start_date": date_s,
-            "end_date": date_s,
-            "count": 1,
-        })
-
-    # Si trop d'étapes, garder les plus importantes tout en préservant l'ordre chronologique
+    # Si trop d'étapes (> max_stops), échantillonner régulièrement pour garder le début, la fin et les grandes étapes
     if len(raw_stops) > max_stops:
-        top_names = {s["name"] for s in sorted(raw_stops, key=lambda x: -x["count"])[:max_stops]}
-        raw_stops = [s for s in raw_stops if s["name"] in top_names]
+        keep_indices = {0, len(raw_stops) - 1}
+        step = (len(raw_stops) - 1) / (max_stops - 1)
+        for i in range(1, max_stops - 1):
+            keep_indices.add(int(round(i * step)))
+        raw_stops = [raw_stops[i] for i in sorted(keep_indices)]
 
     for idx, s in enumerate(raw_stops, start=1):
         s["num"] = idx
@@ -99,7 +127,7 @@ def _fetch_tile(session: requests.Session, z: int, tx: int, ty: int) -> Image.Im
     if ty < 0 or ty >= n:
         return None
     tx_mod = tx % n
-    for tmpl in (ESRI_NATGEO_URL, ESRI_STREET_URL):
+    for tmpl in (ESRI_SATELLITE_URL, ESRI_OCEAN_URL):
         try:
             resp = session.get(tmpl.format(z=z, x=tx_mod, y=ty), timeout=15)
             if resp.status_code == 200 and resp.content:
@@ -110,13 +138,12 @@ def _fetch_tile(session: requests.Session, z: int, tx: int, ty: int) -> Image.Im
 
 
 def _load_bold_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [
+    for path in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/SFNS.ttf",
-    ]
-    for path in candidates:
+    ):
         if Path(path).exists():
             try:
                 return ImageFont.truetype(path, size=size)
@@ -125,37 +152,63 @@ def _load_bold_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _draw_dashed_line(
+    draw: ImageDraw.ImageDraw,
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    fill: tuple[int, int, int, int],
+    width: int = 2,
+    dash: float = 8.0,
+    gap: float = 6.0,
+) -> None:
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    dist = math.hypot(dx, dy)
+    if dist < 1.0:
+        return
+    ux, uy = dx / dist, dy / dist
+    pos = 0.0
+    while pos < dist:
+        end = min(dist, pos + dash)
+        draw.line(
+            [(p1[0] + ux * pos, p1[1] + uy * pos), (p1[0] + ux * end, p1[1] + uy * end)],
+            fill=fill,
+            width=width,
+        )
+        pos += dash + gap
+
+
 def render_country_map_hd(
     selected_rows: list[dict[str, Any]],
     output_png: Path,
+    polarsteps_steps: list[dict[str, Any]] | None = None,
+    polarsteps_trace: list[tuple[float, float]] | None = None,
     width: int = 1280,
     height: int = 920,
     offline_fallback: bool = False,
 ) -> list[dict[str, Any]]:
-    """Génère une carte HD PNG propre avec tracé doré + pastilles numérotées et renvoie les étapes."""
-    stops = extract_numbered_stops(selected_rows)
+    """Génère une carte HD Satellite Pur (zéro texte parasite) avec vraie trace Polarsteps + pastilles numérotées."""
+    stops = extract_numbered_stops(selected_rows, polarsteps_steps=polarsteps_steps)
 
-    # Tous les points GPS chronologiques pour le tracé fin
+    # Trace GPS réelle du pays (filtrée si fournie, sinon reliée entre les étapes)
     trace_pts: list[tuple[float, float]] = []
-    for r in selected_rows:
-        lat = r.get("gps_lat") if r.get("gps_lat") is not None else r.get("loc_lat")
-        lon = r.get("gps_lon") if r.get("gps_lon") is not None else r.get("loc_lon")
-        if lat is not None and lon is not None:
-            trace_pts.append((float(lat), _unwrap_lon(float(lon))))
+    if polarsteps_trace:
+        for la, lo in polarsteps_trace:
+            trace_pts.append((float(la), _unwrap_lon(float(lo))))
+    else:
+        for s in stops:
+            trace_pts.append((s["lat"], s["lon_u"]))
 
-    all_pts = trace_pts or [(s["lat"], s["lon_u"]) for s in stops]
-    if not all_pts:
-        # Fond sobre si aucune coordonnée
-        img = Image.new("RGB", (width, height), (19, 25, 34))
+    bbox_pts = [(s["lat"], s["lon_u"]) for s in stops] or trace_pts
+    if not bbox_pts:
+        img = Image.new("RGB", (width, height), (14, 22, 34))
         img.save(output_png, format="PNG")
         return stops
 
-    min_lat = min(p[0] for p in all_pts)
-    max_lat = max(p[0] for p in all_pts)
-    min_lon = min(p[1] for p in all_pts)
-    max_lon = max(p[1] for p in all_pts)
+    min_lat = min(p[0] for p in bbox_pts)
+    max_lat = max(p[0] for p in bbox_pts)
+    min_lon = min(p[1] for p in bbox_pts)
+    max_lon = max(p[1] for p in bbox_pts)
 
-    # Choisir le meilleur zoom (4..11) pour que le parcours occupe ~72 % de l'image
     chosen_zoom = 5
     for z in range(11, 2, -1):
         x1, y1 = _latlon_to_world_px(max_lat, min_lon, z)
@@ -170,7 +223,7 @@ def render_country_map_hd(
     left_px = center_x - width / 2.0
     top_px = center_y - height / 2.0
 
-    canvas_img = Image.new("RGB", (width, height), (22, 31, 45))
+    canvas_img = Image.new("RGB", (width, height), (13, 25, 38))
 
     if not offline_fallback:
         tx_min = int(math.floor(left_px / TILE_SIZE))
@@ -192,9 +245,9 @@ def render_country_map_hd(
                         py = int(round(ty * TILE_SIZE - top_px))
                         canvas_img.paste(tile, (px, py))
 
-            # Légère touche éditoriale (contraste + légère désaturation pour faire ressortir le tracé doré)
-            canvas_img = ImageEnhance.Contrast(canvas_img).enhance(1.06)
-            canvas_img = ImageEnhance.Brightness(canvas_img).enhance(0.92)
+            # Contraste cinéma doux pour faire claquer le tracé doré
+            canvas_img = ImageEnhance.Contrast(canvas_img).enhance(1.10)
+            canvas_img = ImageEnhance.Brightness(canvas_img).enhance(0.88)
 
     draw = ImageDraw.Draw(canvas_img, "RGBA")
 
@@ -202,46 +255,54 @@ def render_country_map_hd(
         wx, wy = _latlon_to_world_px(lat, lon_u, chosen_zoom)
         return wx - left_px, wy - top_px
 
-    # 1. Tracé GPS doré avec halo sombre (lisible sur océan ET sur terre)
-    route_xy = [to_img_xy(la, lo) for la, lo in ([(s["lat"], s["lon_u"]) for s in stops] if len(stops) >= 2 else trace_pts)]
-    if len(route_xy) >= 2:
-        draw.line(route_xy, fill=(12, 16, 23, 180), width=7, joint="curve")
-        draw.line(route_xy, fill=(245, 166, 35, 240), width=4, joint="curve")
+    # 1. Tracé réel fluide (trait continu doré sur terre/mer courte, pointillés fins sur longs trajets aériens > 220 km)
+    if len(trace_pts) >= 2:
+        for i in range(len(trace_pts) - 1):
+            la1, lo1 = trace_pts[i]
+            la2, lo2 = trace_pts[i + 1]
+            p1 = to_img_xy(la1, lo1)
+            p2 = to_img_xy(la2, lo2)
+            # Éviter de dessiner un segment hors-carte absurde
+            if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) < 1.5:
+                continue
+            km = haversine_km(la1, lo1 - (360.0 if lo1 > 180 else 0.0), la2, lo2 - (360.0 if lo2 > 180 else 0.0))
+            if km > 220.0:
+                _draw_dashed_line(draw, p1, p2, fill=(251, 191, 36, 175), width=2)
+            else:
+                draw.line([p1, p2], fill=(10, 14, 22, 185), width=6)
+                draw.line([p1, p2], fill=(251, 191, 36, 245), width=3)
 
-    # 2. Pastilles numérotées propres (anti-chevauchement)
+    # 2. Pastilles numérotées propres (1, 2, 3...) avec anti-chevauchement strict
     font = _load_bold_font(17)
     placed: list[tuple[float, float]] = []
     radius = 15
 
     for s in stops:
         px, py = to_img_xy(s["lat"], s["lon_u"])
-        # Décalage léger en spirale si une autre pastille est trop proche (< 30 px)
         orig_x, orig_y = px, py
-        for step_i in range(1, 18):
-            if all(math.hypot(px - ox, py - oy) >= radius * 2.05 for ox, oy in placed):
+        for step_i in range(1, 24):
+            if all(math.hypot(px - ox, py - oy) >= radius * 2.15 for ox, oy in placed):
                 break
-            ang = step_i * 0.9
-            dist = 14 + step_i * 3.5
+            ang = step_i * 0.85
+            dist = 16 + step_i * 3.8
             px = orig_x + math.cos(ang) * dist
             py = orig_y + math.sin(ang) * dist
 
-        px = max(radius + 6, min(width - radius - 6, px))
-        py = max(radius + 6, min(height - radius - 6, py))
+        px = max(radius + 8, min(width - radius - 8, px))
+        py = max(radius + 8, min(height - radius - 8, py))
         placed.append((px, py))
 
-        # Petit trait de rappel si la pastille a été décalée
-        if math.hypot(px - orig_x, py - orig_y) > 8:
-            draw.line([(orig_x, orig_y), (px, py)], fill=(255, 255, 255, 210), width=2)
-            draw.ellipse((orig_x - 3, orig_y - 3, orig_x + 3, orig_y + 3), fill=(245, 166, 35, 255))
+        if math.hypot(px - orig_x, py - orig_y) > 9:
+            draw.line([(orig_x, orig_y), (px, py)], fill=(255, 255, 255, 215), width=2)
+            draw.ellipse((orig_x - 3.5, orig_y - 3.5, orig_x + 3.5, orig_y + 3.5), fill=(251, 191, 36, 255))
 
-        # Halo sombre + cercle or + bordure blanche + chiffre centré
-        draw.ellipse((px - radius - 2, py - radius - 2, px + radius + 2, py + radius + 2), fill=(12, 16, 23, 200))
-        draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=(217, 140, 26, 255), outline=(255, 255, 255, 255), width=2)
+        draw.ellipse((px - radius - 2.5, py - radius - 2.5, px + radius + 2.5, py + radius + 2.5), fill=(8, 12, 20, 215))
+        draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=(229, 169, 60, 255), outline=(255, 255, 255, 255), width=2)
 
         label = str(s["num"])
         bbox = draw.textbbox((0, 0), label, font=font)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        draw.text((px - tw / 2.0, py - th / 2.0 - 2), label, fill=(255, 255, 255, 255), font=font)
+        draw.text((px - tw / 2.0, py - th / 2.0 - 2), label, fill=(12, 16, 23, 255), font=font)
 
     canvas_img.save(output_png, format="PNG", optimize=True)
     return stops
