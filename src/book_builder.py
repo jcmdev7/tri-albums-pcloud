@@ -14,7 +14,9 @@ Fonctionnalités :
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
@@ -561,6 +563,14 @@ def build_country_pdf(
     return page_num
 
 
+def _ascii_slug(name: str, fallback: str = "Pays") -> str:
+    """Nom 100 % ASCII propre sans accents ni espaces étranges (évite tout bug Unicode pCloud)."""
+    nfc = unicodedata.normalize("NFC", (name or "").strip())
+    stripped = "".join(ch for ch in unicodedata.normalize("NFD", nfc) if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", stripped).strip("_")
+    return cleaned[:60] or fallback
+
+
 def build_books_for_countries(
     db: StateDB,
     pc: PCloudClient,
@@ -608,7 +618,7 @@ def build_books_for_countries(
 
     results: list[dict[str, Any]] = []
     for cname, crows in sorted(by_country.items(), key=lambda x: -len(x[1])):
-        safe_country = sanitize_folder_segment(cname, "Pays")
+        safe_country = _ascii_slug(cname, "Pays")
         country_code = crows[0].get("country_code")
         selected = select_best_photos_for_country(
             crows,
@@ -621,13 +631,13 @@ def build_books_for_countries(
         # 1. Dossier Best-of prêt à imprimer sur pCloud (qualité 100 % originale)
         country_dir = f"{BOOKS_ROOT}/{safe_country}"
         bestof_dir = f"{country_dir}/Photos_BestOf"
-        _, bestof_folder_id = pc.ensure_folder(bestof_dir)
-        existing_names = {e.name for e in pc.walk_files(bestof_dir)}
+        real_bestof_dir, bestof_folder_id = pc.ensure_folder(bestof_dir)
+        existing_names = {e.name for e in pc.walk_files(real_bestof_dir)}
 
         copied_bestof = 0
         for idx, r in enumerate(selected, start=1):
             date_part = (r.get("taken_at") or "sans-date")[:10] if r.get("taken_source") in ("exif", "filename") else "sans-date"
-            place_part = sanitize_folder_segment(r.get("city_name") or r.get("step_name") or safe_country, safe_country)[:28]
+            place_part = _ascii_slug(r.get("step_name") or r.get("city_name") or safe_country, safe_country)[:28]
             ext = Path(r.get("dest_name") or r.get("name") or "photo.jpg").suffix.lower() or ".jpg"
             fname = f"{idx:03d}_{date_part}_{place_part}{ext}"
             if fname in existing_names:

@@ -299,6 +299,9 @@ class PCloudClient:
                 resp.raise_for_status()
                 data = resp.json()
                 if int(data.get("result", 0)) == 0:
+                    metas = data.get("metadata") or []
+                    if metas and isinstance(metas, list):
+                        log.info("Upload pCloud confirmé : %s (%s octets)", metas[0].get("path"), metas[0].get("size"))
                     return data
                 if int(data.get("result", 0)) in RETRYABLE_CODES:
                     time.sleep(2 ** attempt)
