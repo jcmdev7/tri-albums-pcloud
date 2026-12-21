@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "updated": "2026-12-21T04:13:23.901322+00:00",
+  "updated": "2026-12-21T10:50:51.280625+00:00",
   "phase": "done",
   "progress": 1.0,
   "totals": {
@@ -242,10 +242,10 @@
     },
     {
       "name": "A_verifier",
-      "kept": 1488,
-      "copied": 1488,
+      "kept": 1450,
+      "copied": 1450,
       "steps": {
-        "Autres": 1488
+        "Autres": 1450
       }
     },
     {
@@ -264,6 +264,27 @@
       }
     },
     {
+      "name": "Australie",
+      "kept": 690,
+      "copied": 690,
+      "steps": {
+        "Mackay": 144,
+        "Brisbane": 110,
+        "Airlie Beach": 102,
+        "Gladstone": 65,
+        "Gold Coast": 55,
+        "Rockhampton": 53,
+        "Sunshine Coast": 40,
+        "Whitsundays": 31,
+        "Bundaberg": 30,
+        "Proserpine": 24,
+        "Hervey Bay": 18,
+        "Cannonvale": 9,
+        "Jubilee Pocket": 7,
+        "Agnes Water": 2
+      }
+    },
+    {
       "name": "Fidji",
       "kept": 668,
       "copied": 668,
@@ -275,27 +296,6 @@
         "Northern": 16,
         "Vaileka": 8,
         "Labasa": 6
-      }
-    },
-    {
-      "name": "Australie",
-      "kept": 652,
-      "copied": 652,
-      "steps": {
-        "Mackay": 144,
-        "Brisbane": 110,
-        "Gladstone": 65,
-        "Airlie Beach": 64,
-        "Gold Coast": 55,
-        "Rockhampton": 53,
-        "Sunshine Coast": 40,
-        "Whitsundays": 31,
-        "Bundaberg": 30,
-        "Proserpine": 24,
-        "Hervey Bay": 18,
-        "Cannonvale": 9,
-        "Jubilee Pocket": 7,
-        "Agnes Water": 2
       }
     },
     {
@@ -327,6 +327,23 @@
       }
     }
   ],
+  "diagnostic_a_verifier": {
+    "before_count": 1488,
+    "recovered_total": 38,
+    "remaining_count": 1450,
+    "recovered_by_method": {
+      "folder_hint": 38
+    },
+    "top_remaining_folders": [
+      {
+        "folder": "00 appareil photo/DCIM1/100MSDCF",
+        "count": 1450,
+        "years": "2017 (1450)",
+        "cameras": "SONY DSC-RX10M4 (1450)",
+        "reason": "Sans GPS · Dates hors Polarsteps ou horloge décalée (2017-01-18 -> 2017-01-20)"
+      }
+    ]
+  },
   "vault_ready": true,
   "last_error": null
 }
