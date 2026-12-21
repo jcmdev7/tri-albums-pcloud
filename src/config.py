@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 SCHEMA_VERSION = 3
+RESOLVER_VERSION = 2
 ALLOWED_RESET_PREFIX = "/_Tri_Polarsteps_Bot/"
 
 

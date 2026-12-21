@@ -335,6 +335,32 @@ class PCloudClient:
             "hash": int(meta.get("hash", 0)),
         }
 
+    def move_file_to(self, fileid: int, target_folderid: int, target_name: str) -> dict:
+        """Déplace une copie existante dans Albums_V2 vers un autre dossier (anti-collision)."""
+        stem, dot, ext = target_name.rpartition(".")
+        if not dot:
+            stem, ext = target_name, ""
+        else:
+            ext = "." + ext
+
+        candidate = target_name
+        for attempt in range(1, 20):
+            try:
+                moved = self.call("renamefile", fileid=fileid, tofolderid=target_folderid, toname=candidate)
+                meta = moved.get("metadata", {})
+                return {
+                    "fileid": int(meta.get("fileid", fileid)),
+                    "name": meta.get("name", candidate),
+                    "size": int(meta.get("size", 0)),
+                    "hash": int(meta.get("hash", 0)),
+                }
+            except PCloudError as exc:
+                if exc.code == 2004:  # fichier du même nom déjà présent dans le dossier cible
+                    candidate = f"{stem}_r{attempt}{ext}"
+                    continue
+                raise
+        raise PCloudError(2004, f"Trop de collisions de nom pour {target_name}")
+
     # ------------------------------------------------------------------ partage web (vignettes)
     def get_or_create_folder_publink(self, folder_path: str) -> str:
         """Crée ou récupère le code de partage public du dossier d'albums (pour les vignettes web)."""

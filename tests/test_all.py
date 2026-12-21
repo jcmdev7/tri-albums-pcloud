@@ -140,6 +140,12 @@ class FakePCloud:
         self.copied_files[self.next_file_id] = dest
         return dest
 
+    def move_file_to(self, fileid: int, target_folderid: int, target_name: str) -> dict:
+        rec = self.copied_files[fileid]
+        rec["folderid"] = target_folderid
+        rec["name"] = target_name
+        return dict(rec)
+
     def get_or_create_folder_publink(self, folder_path: str) -> str:
         return "PUBLINK_TEST_CODE_123"
 
@@ -354,6 +360,83 @@ class TestEndToEndPipeline(unittest.TestCase):
                 bot2.close()
             self.assertEqual(len(pc.reset_calls), 1)
             self.assertEqual(len(pc.copied_files), copied_count_before)
+
+
+class TestReclassifyIntelligence(unittest.TestCase):
+    def test_reclassify_recovers_by_consensus_step_camera_and_visual_phash(self):
+        from src.reclassify import analyze_and_reclassify
+        cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+
+        trip_json = json.dumps({
+            "id": 200,
+            "name": "Indonésie",
+            "all_steps": [{
+                "id": 10,
+                "display_name": "Kelimutu",
+                "start_time": 1680000000,
+                "location": {"lat": -8.7667, "lon": 121.8167, "country_code": "ID"},
+            }],
+        }).encode("utf-8")
+        tl = parse_polarsteps_documents([("/polar/id/trip.json", trip_json)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "test.sqlite")
+            try:
+                def ins(fid, path, **kw):
+                    rec = {
+                        "fileid": fid, "path": path, "name": path.rsplit("/", 1)[-1],
+                        "size": 1000, "hash": str(fid * 10), "width": 1200, "height": 900,
+                        "pcloud_created": "", "taken_at": None, "taken_source": "unknown",
+                        "taken_precision": "unknown", "gps_lat": None, "gps_lon": None,
+                        "camera": None, "phash": None, "sharpness": 100.0, "brightness": 120.0,
+                        "clipped_ratio": 0.01, "megapixels": 1.08, "is_screenshot": 0, "is_document": 0,
+                        "quality_score": 70.0, "tech_reject": None,
+                        "country_code": None, "country_name": None, "city_name": None,
+                        "step_name": None, "trip_name": None, "loc_source": "unknown",
+                        "loc_confidence": "low", "loc_lat": None, "loc_lon": None,
+                    }
+                    rec.update(kw)
+                    db.upsert_photo_scan(rec)
+                    db.mark_kept(fid, "_A_verifier/Sans_date" if not rec["country_name"] else f"{rec['country_name']}/2023-03", rec["name"])
+                    db.mark_copied(fid, 1000 + fid, rec["name"], str(fid * 10), 1000)
+
+                # 3 photos prouvées dans le dossier "50 Excursion Bateau" -> consensus Indonésie
+                for i in (1, 2, 3):
+                    ins(i, f"/00 Photos Voyage/50 Excursion Bateau/P{i}.jpg",
+                        country_code="ID", country_name="Indonésie", city_name="Labuan Bajo",
+                        loc_source="exif_gps", gps_lat=-8.496, gps_lon=119.887,
+                        taken_at="2023-04-01T10:00:00+00:00", taken_source="exif",
+                        camera="Sony A7", phash="000000000000ffff")
+
+                # Cas A : photo sans GPS ni date dans le même dossier "50 Excursion Bateau" -> folder_consensus
+                ins(10, "/00 Photos Voyage/50 Excursion Bateau/WhatsApp_10.jpg")
+                # Cas B : dossier nommé avec étape Polarsteps "Kelimutu" -> folder_polarsteps_step (ou alias)
+                ins(11, "/00 Photos Voyage/77 Lever soleil Kelimutu/DSC11.jpg")
+                # Cas C : même appareil photo 30 min après P1 -> camera_session
+                ins(12, "/00 Photos Voyage/Vrac/DSC12.jpg",
+                    camera="Sony A7", taken_at="2023-04-01T10:30:00+00:00", taken_source="exif")
+                # Cas D : photo jumelle WhatsApp sans EXIF mais phash à distance 1 de P1 -> visual_phash_match
+                ins(13, "/00 Photos Voyage/Vrac/WA_13.jpg", phash="000000000000fffe")
+                # Cas E : photo vraiment orpheline -> reste dans _A_verifier + apparaît dans le diagnostic
+                ins(14, "/00 Photos Voyage/00 Photos V appareil /ORPHELINE.jpg", phash="ffff0000ffff0000")
+                db.commit()
+
+                updates, diag, report = analyze_and_reclassify(db, tl)
+                by_id = {u["fileid"]: u["row"] for u in updates}
+
+                self.assertEqual(diag["before_count"], 5)
+                self.assertEqual(diag["recovered_total"], 4)
+                self.assertEqual(diag["remaining_count"], 1)
+                self.assertEqual(by_id[10]["country_code"], "ID")
+                self.assertEqual(by_id[10]["loc_source"], "folder_consensus")
+                self.assertEqual(by_id[11]["country_code"], "ID")
+                self.assertEqual(by_id[12]["country_code"], "ID")
+                self.assertEqual(by_id[12]["loc_source"], "camera_session")
+                self.assertEqual(by_id[13]["country_code"], "ID")
+                self.assertEqual(by_id[13]["loc_source"], "visual_phash_match")
+                self.assertIn("00 Photos V appareil", report)
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

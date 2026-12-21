@@ -255,6 +255,44 @@ class StateDB:
             (error[:500], fileid),
         )
 
+    def update_reclassified_photo(self, row: dict[str, Any], dest_name: str | None = None) -> None:
+        self.conn.execute(
+            """
+            UPDATE photos
+            SET country_code = :country_code,
+                country_name = :country_name,
+                city_name = :city_name,
+                step_name = :step_name,
+                trip_name = :trip_name,
+                loc_source = :loc_source,
+                loc_confidence = :loc_confidence,
+                loc_lat = :loc_lat,
+                loc_lon = :loc_lon,
+                taken_at = :taken_at,
+                taken_source = :taken_source,
+                album_rel_dir = :album_rel_dir,
+                dest_name = COALESCE(:new_dest_name, dest_name),
+                target_name = COALESCE(:new_dest_name, target_name)
+            WHERE fileid = :fileid
+            """,
+            {
+                "fileid": int(row["fileid"]),
+                "country_code": row.get("country_code"),
+                "country_name": row.get("country_name"),
+                "city_name": row.get("city_name"),
+                "step_name": row.get("step_name"),
+                "trip_name": row.get("trip_name"),
+                "loc_source": row.get("loc_source", "unknown"),
+                "loc_confidence": row.get("loc_confidence", "low"),
+                "loc_lat": row.get("loc_lat"),
+                "loc_lon": row.get("loc_lon"),
+                "taken_at": row.get("taken_at"),
+                "taken_source": row.get("taken_source", "unknown"),
+                "album_rel_dir": row.get("album_rel_dir"),
+                "new_dest_name": dest_name,
+            },
+        )
+
     def all_photos(self) -> list[sqlite3.Row]:
         return list(self.conn.execute("SELECT * FROM photos ORDER BY fileid").fetchall())
 

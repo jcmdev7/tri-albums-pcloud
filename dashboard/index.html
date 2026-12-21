@@ -281,6 +281,12 @@
         <tbody id="st-countries"><tr><td colspan="4" class="muted">En attente du premier run V3…</td></tr></tbody>
       </table>
     </div>
+
+    <div class="card" id="diag-card" style="display:none;">
+      <div class="muted" style="margin-bottom:8px;">Analyse automatique de « _A_verifier »</div>
+      <div id="st-diag-summary" style="margin-bottom:10px;font-size:13px;"></div>
+      <div id="st-diag-details"></div>
+    </div>
   </section>
 </main>
 
@@ -338,6 +344,11 @@ const SOURCE_FR = {
   polarsteps_trace: "Trace Polarsteps",
   polarsteps_step: "Étape Polarsteps",
   folder_hint: "Dossier source",
+  folder_polarsteps_step: "Nom étape Polarsteps (dossier)",
+  folder_consensus: "Majorité du même dossier",
+  sequence_neighbor: "Dossiers numérotés voisins",
+  camera_session: "Même appareil (< 2h)",
+  visual_phash_match: "Photo jumelle (visuel)",
   unknown: "À vérifier"
 };
 
@@ -462,6 +473,27 @@ async function loadStatus() {
       }).join("")
     : '<tr><td colspan="4" class="muted">En attente du premier run V3…</td></tr>';
 
+  // Diagnostic _A_verifier si disponible
+  const diag = data.diagnostic_a_verifier;
+  const diagCard = document.getElementById("diag-card");
+  if (diag) {
+    diagCard.style.display = "block";
+    const rec = diag.recovered_by_method || {};
+    const recChips = Object.entries(rec).filter(([, v]) => v > 0)
+      .map(([k, v]) => `<span class="chip">${esc(SOURCE_FR[k] || k)} : <b>+${v}</b></span>`).join("");
+    document.getElementById("st-diag-summary").innerHTML =
+      `Avant analyse : <b>${diag.before_count ?? 0}</b> · Reclassées automatiquement : <b>${diag.recovered_total ?? 0}</b> · Restantes dans _A_verifier : <b>${diag.remaining_count ?? 0}</b>` +
+      (recChips ? `<div style="margin-top:6px;">${recChips}</div>` : "");
+    const remFolders = (diag.top_remaining_folders || []).map(f =>
+      `<tr><td>${esc(f.folder)}</td><td class="num">${f.count}</td><td class="muted">${esc(f.years || "—")}</td><td class="muted">${esc(f.cameras || "—")}</td><td class="muted">${esc(f.reason || "—")}</td></tr>`
+    ).join("");
+    document.getElementById("st-diag-details").innerHTML = remFolders
+      ? `<table><thead><tr><th>Dossier source</th><th class="num">Restantes</th><th>Années EXIF</th><th>Appareils</th><th>Pourquoi</th></tr></thead><tbody>${remFolders}</tbody></table>`
+      : '<span class="muted">Plus aucune photo orpheline !</span>';
+  } else {
+    diagCard.style.display = "none";
+  }
+
   // Si aucun coffre encore généré, montrer le suivi par défaut
   if (!data.vault_ready && !vaultData) {
     switchView("status");
@@ -554,10 +586,27 @@ function updatePlaceDropdown() {
 function initMap() {
   if (mapObj) return;
   mapObj = L.map("map", { zoomControl: true }).setView([20, 15], 2);
-  L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
-    maxZoom: 19,
-    attribution: "&copy; OpenStreetMap &copy; CARTO"
-  }).addTo(mapObj);
+
+  const esriStreet = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+    { maxZoom: 18, attribution: "Tiles &copy; Esri" }
+  );
+  const esriNatGeo = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/NatGeo_World_Map/MapServer/tile/{z}/{y}/{x}",
+    { maxZoom: 16, attribution: "Tiles &copy; Esri, National Geographic" }
+  );
+  const esriSat = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    { maxZoom: 18, attribution: "Tiles &copy; Esri" }
+  );
+
+  esriStreet.addTo(mapObj);
+  L.control.layers(
+    { "🗺️ Plan": esriStreet, "🧭 Atlas Voyage": esriNatGeo, "🛰️ Satellite": esriSat },
+    null,
+    { position: "topright" }
+  ).addTo(mapObj);
+
   routeLayer = L.layerGroup().addTo(mapObj);
   stepLayer = L.layerGroup().addTo(mapObj);
   clusterLayer = L.markerClusterGroup({ maxClusterRadius: 48, showCoverageOnHover: false });

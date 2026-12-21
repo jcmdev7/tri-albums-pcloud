@@ -120,6 +120,14 @@ def build_status_json(db: StateDB, total_source_images: int | None = None) -> di
     else:
         progress = 0.0
 
+    raw_diag = db.get_meta("diagnostic_a_verifier")
+    diagnostic = None
+    if raw_diag:
+        try:
+            diagnostic = json.loads(raw_diag)
+        except ValueError:
+            diagnostic = None
+
     return {
         "schema_version": 3,
         "updated": datetime.now(timezone.utc).isoformat(),
@@ -134,6 +142,7 @@ def build_status_json(db: StateDB, total_source_images: int | None = None) -> di
         },
         "reasons": stats["reasons"],
         "countries": stats["countries"],
+        "diagnostic_a_verifier": diagnostic,
         "vault_ready": stats["copied"] > 0 and bool(db.get_meta("pcloud_publink_code")),
         "last_error": db.get_meta("last_error") or None,
     }

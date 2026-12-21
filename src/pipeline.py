@@ -6,6 +6,7 @@ Aucun fichier original dans `/00 Photos Voyage` n'est jamais modifié ni déplac
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tempfile
@@ -16,12 +17,13 @@ from typing import Any
 
 import imagehash
 
-from .config import SCHEMA_VERSION, config_fingerprint
+from .config import RESOLVER_VERSION, SCHEMA_VERSION, config_fingerprint
 from .db import StateDB
 from .exif_vision import analyze_image_bytes
 from .geo import GeoEngine, get_geo_engine
 from .pcloud import FileEntry, PCloudClient, PCloudError
 from .polarsteps import PolarstepsTimeline, parse_polarsteps_documents
+from .reclassify import analyze_and_reclassify
 from .resolver import build_album_rel_dir, resolve_photo_location
 from .web_export import export_web_artifacts, generate_access_code
 
@@ -29,6 +31,7 @@ log = logging.getLogger("pipeline")
 
 STATE_FILENAME = "state_v3.sqlite.gz"
 ACCESS_CODE_FILENAME = "code_acces_web.txt"
+DIAGNOSTIC_FILENAME = "rapport_a_verifier.txt"
 
 
 def _quality_rank_key(row: Any) -> tuple:
@@ -560,6 +563,61 @@ class PhotoSortPipeline:
         log.info("Tri V3 terminé avec succès !")
         return True
 
+    # ------------------------------------------------------------------ Phase 4 : Analyse & reclassement rapide de `_A_verifier`
+    def reclassify_phase(self) -> bool:
+        """Analyse les photos `_A_verifier` depuis SQLite et déplace les photos identifiées dans Albums_V2."""
+        assert self.db is not None
+        log.info("Lancement de l'analyse & reclassement rapide de _A_verifier (resolver_version=%d)...", RESOLVER_VERSION)
+        updates, diagnostic, report_text = analyze_and_reclassify(self.db, self.timeline, geo=self.geo)
+        log.info(
+            "Analyse _A_verifier : %d avant -> %d reclassée(s) automatiquement, %d restante(s)",
+            diagnostic["before_count"],
+            diagnostic["recovered_total"],
+            diagnostic["remaining_count"],
+        )
+
+        # Déposer le rapport humain détaillé dans pCloud
+        try:
+            self.pc.upload_bytes(report_text.encode("utf-8"), self.work_dir, DIAGNOSTIC_FILENAME)
+        except PCloudError as exc:
+            log.warning("Impossible d'écrire %s sur pCloud : %s", DIAGNOSTIC_FILENAME, exc)
+
+        # Déplacer uniquement les copies déjà existantes dans Albums_V2 dont le dossier change
+        moved_ok = 0
+        for item in updates:
+            row = item["row"]
+            new_dir = str(item["new_dir"])
+            dest_fileid = row.get("dest_fileid")
+            cur_name = row.get("dest_name") or row.get("target_name") or row["name"]
+            new_dest_name = cur_name
+
+            if dest_fileid and self.cfg["albums"].get("copy", True):
+                full_dir = f"{self.albums_root.rstrip('/')}/{new_dir}"
+                try:
+                    _, folder_id = self.pc.ensure_folder(full_dir)
+                    res = self.pc.move_file_to(int(dest_fileid), folder_id, str(cur_name))
+                    new_dest_name = res["name"]
+                    moved_ok += 1
+                except Exception as exc:
+                    log.warning("Déplacement impossible fileid=%s -> %s : %s", dest_fileid, new_dir, exc)
+                    continue
+
+            self.db.update_reclassified_photo(row, dest_name=new_dest_name)
+            self._dirty_count += 1
+            self.flush(force=False)
+
+            if self._time_left() < 180.0:
+                log.info("Budget temps atteint pendant le reclassement (%d déplacées). Reprise au prochain run.", moved_ok)
+                self.db.set_meta("diagnostic_a_verifier", json.dumps(diagnostic, ensure_ascii=False))
+                self.flush(force=True)
+                return False
+
+        self.db.set_meta("diagnostic_a_verifier", json.dumps(diagnostic, ensure_ascii=False))
+        self.db.set_meta("resolver_version", str(RESOLVER_VERSION))
+        self.flush(force=True)
+        log.info("Reclassement terminé : %d photo(s) déplacée(s) hors de _A_verifier.", moved_ok)
+        return True
+
     # ------------------------------------------------------------------ Exécution globale
     def run(self) -> None:
         db = self.load_or_init_state()
@@ -578,13 +636,17 @@ class PhotoSortPipeline:
                 phase = db.get_meta("phase")
 
             if phase == "copy":
-                self.copy_phase()
-                return
+                if not self.copy_phase():
+                    return
+                phase = db.get_meta("phase")
 
             if phase == "done":
+                if db.get_meta("resolver_version") != str(RESOLVER_VERSION):
+                    self.reclassify_phase()
+                    return
                 # Met simplement à jour l'export web (ex. si le mot de passe WEB_PASSWORD a changé)
                 self.flush(force=True)
-                log.info("Albums déjà à jour (phase=done).")
+                log.info("Albums déjà à jour (phase=done, resolver_version=%s).", RESOLVER_VERSION)
         except Exception as exc:
             log.exception("Erreur fatale dans le pipeline V3 : %s", exc)
             db.set_meta("last_error", f"{type(exc).__name__}: {exc}")
