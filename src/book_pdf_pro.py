@@ -30,7 +30,7 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
-from .ai_curator import generate_chapter_editorials_gemini, match_highlight
+from .ai_curator import match_highlight, plan_chapter_layouts_gemini
 from .db import StateDB
 from .geo import GeoEngine, get_geo_engine, normalize_text
 from .map_renderer import render_country_map_hd
@@ -794,6 +794,97 @@ def _build_clean_chapters(
     return merged
 
 
+def _display_chapter_parts(ch_title: str) -> tuple[str, str]:
+    """Sépare un titre interne ('2023-06 · Ubud' ou '★ 7 Juillet 2023 — Anniversaire de Célian') en (date_label, titre_propre)."""
+    if ch_title.startswith("★ "):
+        body = ch_title[2:].strip()
+        if " — " in body:
+            d_part, t_part = body.split(" — ", 1)
+            return d_part.strip(), t_part.strip()
+        return "", body
+    if " · " in ch_title:
+        ym, place = ch_title.split(" · ", 1)
+        if len(ym) == 7 and ym[4] == "-" and ym[5:7] in MONTHS_FR:
+            return f"{MONTHS_FR[ym[5:7]]} {ym[:4]}", place.strip()
+        return ym.strip(), place.strip()
+    return "", ch_title.strip()
+
+
+def _render_planned_page(
+    layout: str,
+    page_rows: list[dict[str, Any]],
+    caption: str,
+    country_name: str,
+    ch_title: str,
+    img_uris: dict[int, str],
+    img_dims: dict[int, tuple[int, int]],
+    page_num: int,
+) -> str:
+    """Rend une page selon un gabarit décidé par Gemini Pro (avec légende éditoriale sur mesure)."""
+    cap_final = caption or _footer_captions(page_rows)
+    if layout == "full_bleed" and len(page_rows) == 1:
+        r0 = page_rows[0]
+        if _is_portrait(r0, img_dims):
+            slot = _render_slot(r0, 0.0, 0.0, 192.0, PAGE_H_MM, img_uris, img_dims, allow_cover=False, border=False)
+            place = r0.get("city_name") or r0.get("step_name") or country_name
+            d_fr = _format_date_fr(r0.get("taken_at")) if r0.get("taken_source") in ("exif", "filename") else ""
+            aside = (
+                f'<div class="mag-aside">'
+                f'<div class="aside-rule"></div>'
+                f'<div class="aside-place">{_esc(place)}</div>'
+                + (f'<div class="aside-date">{_esc(d_fr)}</div>' if d_fr else "")
+                + f'<div class="aside-chapter">{_esc(cap_final)}</div>'
+                f"</div>"
+                f'<div class="gal-page-num">{page_num:02d}</div>'
+            )
+            return f'<div class="page">{slot}{aside}</div>'
+        slot = _render_slot(r0, 0.0, 0.0, PAGE_W_MM, PAGE_H_MM, img_uris, img_dims, allow_cover=True, border=False)
+        star = "★ " if r0.get("is_favorite") else ""
+        cap_html = f'<div class="full-bleed-caption">{_esc(star + cap_final)}</div>' if cap_final else ""
+        return f'<div class="page">{slot}{cap_html}<div class="full-bleed-num">{page_num:02d}</div></div>'
+
+    if layout == "diptyque" and len(page_rows) == 2:
+        col_w = (CONTENT_W - GUTTER) / 2.0
+        both_land = _is_landscape(page_rows[0], img_dims) and _is_landscape(page_rows[1], img_dims)
+        box_h = 100.0 if both_land else CONTENT_H
+        box_y = CONTENT_TOP + (CONTENT_H - box_h) / 2.0
+        s0 = _render_slot(page_rows[0], MARGIN_X, box_y, col_w, box_h, img_uris, img_dims)
+        s1 = _render_slot(page_rows[1], MARGIN_X + col_w + GUTTER, box_y, col_w, box_h, img_uris, img_dims)
+        return _gallery_page_html(country_name, ch_title, s0 + s1, cap_final, page_num)
+
+    if layout in ("triptyque_left", "triptyque_right") and len(page_rows) == 3:
+        big_row, s_row1, s_row2 = page_rows[0], page_rows[1], page_rows[2]
+        big_w = 148.0 if _is_portrait(big_row, img_dims) else 160.0
+        small_w = CONTENT_W - big_w - GUTTER
+        small_h = (CONTENT_H - GUTTER) / 2.0
+        if layout == "triptyque_left":
+            s_big = _render_slot(big_row, MARGIN_X, CONTENT_TOP, big_w, CONTENT_H, img_uris, img_dims)
+            rx = MARGIN_X + big_w + GUTTER
+            s1 = _render_slot(s_row1, rx, CONTENT_TOP, small_w, small_h, img_uris, img_dims)
+            s2 = _render_slot(s_row2, rx, CONTENT_TOP + small_h + GUTTER, small_w, small_h, img_uris, img_dims)
+        else:
+            s1 = _render_slot(s_row1, MARGIN_X, CONTENT_TOP, small_w, small_h, img_uris, img_dims)
+            s2 = _render_slot(s_row2, MARGIN_X, CONTENT_TOP + small_h + GUTTER, small_w, small_h, img_uris, img_dims)
+            s_big = _render_slot(big_row, MARGIN_X + small_w + GUTTER, CONTENT_TOP, big_w, CONTENT_H, img_uris, img_dims)
+        return _gallery_page_html(country_name, ch_title, s_big + s1 + s2, cap_final, page_num)
+
+    # Fallback / Quad (jusqu'à 4 photos)
+    cell_w = (CONTENT_W - GUTTER) / 2.0
+    cell_h = (CONTENT_H - GUTTER) / 2.0
+    coords = [
+        (MARGIN_X, CONTENT_TOP),
+        (MARGIN_X + cell_w + GUTTER, CONTENT_TOP),
+        (MARGIN_X, CONTENT_TOP + cell_h + GUTTER),
+        (MARGIN_X + cell_w + GUTTER, CONTENT_TOP + cell_h + GUTTER),
+    ]
+    blocks = "".join(
+        _render_slot(page_rows[k], cx, cy, cell_w, cell_h, img_uris, img_dims)
+        for k, (cx, cy) in enumerate(coords)
+        if k < len(page_rows)
+    )
+    return _gallery_page_html(country_name, ch_title, blocks, cap_final, page_num)
+
+
 def _build_html(
     country_name: str,
     period_str: str,
@@ -802,7 +893,7 @@ def _build_html(
     img_dims: dict[int, tuple[int, int]],
     map_data_uri: str | None,
     stops: list[dict[str, Any]],
-    editorials: dict[str, dict[str, str]],
+    chapter_plans: dict[str, dict[str, Any]],
 ) -> tuple[str, int]:
     """Construit le document HTML complet Dark Luxury et retourne (html, nb_pages_exact)."""
     css = _build_css()
@@ -876,47 +967,51 @@ def _build_html(
     last_was_chapter_open = False
     for ch_idx, (ch_title, ch_rows) in enumerate(chapters, start=1):
         is_special_hl = ch_title.startswith("★ ")
-        ed = editorials.get(ch_title) or {}
+        plan = chapter_plans.get(ch_title) or {}
         working_rows = list(ch_rows)
+        date_lbl, display_title = _display_chapter_parts(ch_title)
+        header_title = f"★ {display_title}" if is_special_hl else display_title
 
         # Ouverture de chapitre UNIQUEMENT si assez de photos pour avoir une vraie galerie derrière
         # et JAMAIS deux ouvertures de chapitre consécutives !
         can_open = (len(working_rows) >= 4 or (is_special_hl and len(working_rows) >= 2)) and not last_was_chapter_open
         if can_open:
-            h_idx = _pick_best_hero(working_rows, img_dims)
+            planned_hero_fid = plan.get("hero_fileid")
+            h_idx = next(
+                (i for i, rr in enumerate(working_rows) if int(rr["fileid"]) == planned_hero_fid),
+                _pick_best_hero(working_rows, img_dims),
+            )
             hero = working_rows.pop(h_idx)
             hero_uri = img_uris.get(int(hero["fileid"]), "")
-            clean_title = ch_title.replace("★ ", "")
-            intro_text = ed.get("intro") or ""
-            subtitle_text = ed.get("subtitle") or _caption_for(hero)
-            hero_caption = ed.get("hero_caption") or _caption_for(hero)
+            intro_text = plan.get("intro") or ""
+            subtitle_text = plan.get("subtitle") or _caption_for(hero)
+            hero_caption = plan.get("hero_caption") or _caption_for(hero)
 
             if is_special_hl:
-                # Plein cadre cinématographique pour les Moments Clés ★
                 hero_img = f'<img class="hero-image" src="{hero_uri}" alt="">' if hero_uri else ""
-                tag_line = f"★ Moment Clé · Chapitre {ch_idx:02d}"
-                if ed.get("subtitle"):
-                    tag_line += f" — {ed['subtitle'].upper()}"
+                tag_line = f"★ Moment Clé · {date_lbl}" if date_lbl else f"★ Moment Clé · Chapitre {ch_idx:02d}"
+                if plan.get("subtitle"):
+                    tag_line += f" — {plan['subtitle'].upper()}"
                 pages_html.append(f"""
                 <div class="page chapter-hero">
                     {hero_img}
                     <div class="scrim"></div>
                     <div class="content">
                         <div class="chapter-tag">{_esc(tag_line)}</div>
-                        <div class="chapter-title">{_esc(clean_title)}</div>
+                        <div class="chapter-title">{_esc(display_title)}</div>
                         {f'<div class="intro">{_esc(intro_text)}</div>' if intro_text else ''}
                     </div>
                 </div>
                 """)
             else:
-                # Split éditorial 40/60 style National Geographic / Taschen
                 hero_img = f'<img src="{hero_uri}" alt="">' if hero_uri else ""
+                tag_meta = f"Chapitre {ch_idx:02d} · {date_lbl}" if date_lbl else f"Chapitre {ch_idx:02d} · {country_name}"
                 pages_html.append(f"""
                 <div class="page chapter-split">
                     <div class="left-panel">
                         <div class="big-num">{ch_idx:02d}</div>
-                        <div class="chapter-tag">Chapitre {ch_idx:02d} &nbsp;·&nbsp; {_esc(country_name)}</div>
-                        <div class="chapter-title">{_esc(clean_title)}</div>
+                        <div class="chapter-tag">{_esc(tag_meta)}</div>
+                        <div class="chapter-title">{_esc(display_title)}</div>
                         <div class="gold-rule"></div>
                         {f'<div class="intro">{_esc(intro_text)}</div>' if intro_text else ''}
                         <div class="subtitle-note">{_esc(hero_caption or subtitle_text)}</div>
@@ -927,7 +1022,38 @@ def _build_html(
             page_num += 1
             last_was_chapter_open = True
 
-        # Pages de galerie Dark Luxury
+        # 3a. Pages conçues par le Directeur Artistique Gemini Pro (si storyboard disponible)
+        planned_pages = plan.get("pages") or []
+        if planned_pages:
+            row_by_fid = {int(r["fileid"]): r for r in working_rows}
+            used_fids: set[int] = set()
+            for pg in planned_pages:
+                p_rows = [row_by_fid[fid] for fid in pg.get("fileids", []) if fid in row_by_fid and fid not in used_fids]
+                if not p_rows:
+                    continue
+                for pr in p_rows:
+                    used_fids.add(int(pr["fileid"]))
+                page_num += 1
+                last_was_chapter_open = False
+                pages_html.append(
+                    _render_planned_page(
+                        pg.get("layout", "diptyque"),
+                        p_rows,
+                        pg.get("caption", ""),
+                        country_name,
+                        header_title,
+                        img_uris,
+                        img_dims,
+                        page_num,
+                    )
+                )
+            # Garder seulement les favoris ou Moments Clés éventuellement non placés par le storyboard
+            working_rows = [
+                r for r in working_rows
+                if int(r["fileid"]) not in used_fids and (r.get("is_favorite") or is_special_hl)
+            ]
+
+        # 3b. Pages de galerie automatiques (repli si pas de storyboard Gemini ou reliquat favoris/moments clés)
         idx = 0
         n = len(working_rows)
         layout_cycle = 0
@@ -937,92 +1063,39 @@ def _build_html(
             r0 = working_rows[idx]
             page_num += 1
 
-            # 1. Photo favorite ou paysage fort seul -> Pleine Page Plein Bord (Full-Bleed)
             if (rem == 1 and _is_landscape(r0, img_dims)) or (
                 r0.get("is_favorite") and _is_landscape(r0, img_dims)
             ) or (layout_cycle % 5 == 3 and _is_landscape(r0, img_dims) and rem >= 4):
-                slot = _render_slot(r0, 0.0, 0.0, PAGE_W_MM, PAGE_H_MM, img_uris, img_dims, allow_cover=True, border=False)
-                cap = _caption_for(r0)
-                star = "★ " if r0.get("is_favorite") else ""
-                cap_html = f'<div class="full-bleed-caption">{_esc(star + cap)}</div>' if cap else ""
                 pages_html.append(
-                    f'<div class="page">{slot}{cap_html}<div class="full-bleed-num">{page_num:02d}</div></div>'
+                    _render_planned_page("full_bleed", [r0], "", country_name, header_title, img_uris, img_dims, page_num)
                 )
                 idx += 1
-
-            # 2. Photo portrait seule -> Split Magazine Asymétrique (grande photo à gauche + bloc éditorial à droite)
             elif rem == 1:
-                slot = _render_slot(r0, 0.0, 0.0, 192.0, PAGE_H_MM, img_uris, img_dims, allow_cover=False, border=False)
-                place = r0.get("city_name") or r0.get("step_name") or country_name
-                d_fr = _format_date_fr(r0.get("taken_at")) if r0.get("taken_source") in ("exif", "filename") else ""
-                aside = (
-                    f'<div class="mag-aside">'
-                    f'<div class="aside-rule"></div>'
-                    f'<div class="aside-place">{_esc(place)}</div>'
-                    + (f'<div class="aside-date">{_esc(d_fr)}</div>' if d_fr else "")
-                    + f'<div class="aside-chapter">{_esc(ch_title.replace("★ ", ""))}</div>'
-                    f"</div>"
-                    f'<div class="gal-page-num">{page_num:02d}</div>'
+                pages_html.append(
+                    _render_planned_page("full_bleed", [r0], "", country_name, header_title, img_uris, img_dims, page_num)
                 )
-                pages_html.append(f'<div class="page">{slot}{aside}</div>')
                 idx += 1
-
-            # 3. Diptyque Galerie Aligné (2 photos côte à côte — sublime pour 2 portraits ou 2 paysages)
             elif rem == 2 or (layout_cycle % 4 == 0 and rem >= 2) or (
                 rem >= 2 and _is_portrait(working_rows[idx], img_dims) and _is_portrait(working_rows[idx + 1], img_dims)
             ):
-                pair = [working_rows[idx], working_rows[idx + 1]]
-                col_w = (CONTENT_W - GUTTER) / 2.0  # 132.25 mm
-                # Hauteur adaptée : pleine hauteur (180mm) pour portraits, format 4:3 cinéma (100mm) pour 2 paysages
-                both_land = _is_landscape(pair[0], img_dims) and _is_landscape(pair[1], img_dims)
-                box_h = 100.0 if both_land else CONTENT_H
-                box_y = CONTENT_TOP + (CONTENT_H - box_h) / 2.0
-                s0 = _render_slot(pair[0], MARGIN_X, box_y, col_w, box_h, img_uris, img_dims)
-                s1 = _render_slot(pair[1], MARGIN_X + col_w + GUTTER, box_y, col_w, box_h, img_uris, img_dims)
-                pages_html.append(_gallery_page_html(country_name, ch_title, s0 + s1, _footer_captions(pair), page_num))
+                pages_html.append(
+                    _render_planned_page("diptyque", working_rows[idx: idx + 2], "", country_name, header_title, img_uris, img_dims, page_num)
+                )
                 idx += 2
-
-            # 4. Triptyque Magazine Aligné (alternance gauche / droite, bords 100% alignés)
             elif rem == 3 or (layout_cycle % 4 in (1, 2) and rem >= 3):
                 trio = [working_rows[idx], working_rows[idx + 1], working_rows[idx + 2]]
                 p_idx = next((k for k, rr in enumerate(trio) if _is_portrait(rr, img_dims)), 0)
-                big_row = trio[p_idx]
-                small_rows = [rr for k, rr in enumerate(trio) if k != p_idx]
-
-                big_w = 148.0 if _is_portrait(big_row, img_dims) else 160.0
-                small_w = CONTENT_W - big_w - GUTTER
-                small_h = (CONTENT_H - GUTTER) / 2.0  # 87.75 mm
-
-                if layout_cycle % 2 == 0:
-                    s_big = _render_slot(big_row, MARGIN_X, CONTENT_TOP, big_w, CONTENT_H, img_uris, img_dims)
-                    rx = MARGIN_X + big_w + GUTTER
-                    s1 = _render_slot(small_rows[0], rx, CONTENT_TOP, small_w, small_h, img_uris, img_dims)
-                    s2 = _render_slot(small_rows[1], rx, CONTENT_TOP + small_h + GUTTER, small_w, small_h, img_uris, img_dims)
-                else:
-                    s1 = _render_slot(small_rows[0], MARGIN_X, CONTENT_TOP, small_w, small_h, img_uris, img_dims)
-                    s2 = _render_slot(small_rows[1], MARGIN_X, CONTENT_TOP + small_h + GUTTER, small_w, small_h, img_uris, img_dims)
-                    s_big = _render_slot(big_row, MARGIN_X + small_w + GUTTER, CONTENT_TOP, big_w, CONTENT_H, img_uris, img_dims)
-
-                pages_html.append(_gallery_page_html(country_name, ch_title, s_big + s1 + s2, _footer_captions(trio), page_num))
+                ordered_trio = [trio[p_idx]] + [rr for k, rr in enumerate(trio) if k != p_idx]
+                ly = "triptyque_left" if layout_cycle % 2 == 0 else "triptyque_right"
+                pages_html.append(
+                    _render_planned_page(ly, ordered_trio, "", country_name, header_title, img_uris, img_dims, page_num)
+                )
                 idx += 3
-
-            # 5. Grille 2×2 Magazine parfaitement alignée (4 photos)
             else:
                 quad = working_rows[idx: idx + 4]
-                cell_w = (CONTENT_W - GUTTER) / 2.0  # 132.25 mm
-                cell_h = (CONTENT_H - GUTTER) / 2.0  # 87.75 mm
-                coords = [
-                    (MARGIN_X, CONTENT_TOP),
-                    (MARGIN_X + cell_w + GUTTER, CONTENT_TOP),
-                    (MARGIN_X, CONTENT_TOP + cell_h + GUTTER),
-                    (MARGIN_X + cell_w + GUTTER, CONTENT_TOP + cell_h + GUTTER),
-                ]
-                blocks = ""
-                for k, (cx, cy) in enumerate(coords):
-                    if k >= len(quad):
-                        break
-                    blocks += _render_slot(quad[k], cx, cy, cell_w, cell_h, img_uris, img_dims)
-                pages_html.append(_gallery_page_html(country_name, ch_title, blocks, _footer_captions(quad), page_num))
+                pages_html.append(
+                    _render_planned_page("quad", quad, "", country_name, header_title, img_uris, img_dims, page_num)
+                )
                 idx += len(quad)
 
             layout_cycle += 1
@@ -1084,13 +1157,6 @@ def build_country_pdf_pro(
 
     chapters = _build_clean_chapters(rows, highlights=highlights, min_chapter_photos=4)
 
-    editorials = generate_chapter_editorials_gemini(
-        country_name=country_name,
-        chapters=chapters,
-        img_map=img_map,
-        step_descriptions=step_descriptions,
-    )
-
     period_str = _format_period_fr(
         [r.get("taken_at") or "" for r in rows if r.get("taken_source") in ("exif", "filename")]
     )
@@ -1118,6 +1184,15 @@ def build_country_pdf_pro(
             img_uris[fid] = uri
             img_dims[fid] = (w, h)
 
+    # Storyboard, mise en page & rédaction éditoriale conçus par Gemini Pro (gracieux si pas de clé)
+    chapter_plans = plan_chapter_layouts_gemini(
+        country_name=country_name,
+        chapters=chapters,
+        img_map=img_map,
+        img_dims=img_dims,
+        step_descriptions=step_descriptions,
+    )
+
     html_doc, total_pages = _build_html(
         country_name=country_name,
         period_str=period_str,
@@ -1126,7 +1201,7 @@ def build_country_pdf_pro(
         img_dims=img_dims,
         map_data_uri=map_data_uri,
         stops=stops,
-        editorials=editorials,
+        chapter_plans=chapter_plans,
     )
 
     HTML(string=html_doc, base_url="").write_pdf(str(output_pdf))
