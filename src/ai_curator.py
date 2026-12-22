@@ -37,6 +37,15 @@ log = logging.getLogger("ai_curator")
 CLIP_VISION_MODEL = "Qdrant/clip-ViT-B-32-vision"
 CLIP_TEXT_MODEL = "Qdrant/clip-ViT-B-32-text"
 
+# Modèles Gemini par ordre de performance multimodale (avec fallback automatique)
+GEMINI_MODELS_PRIORITY = [
+    "gemini-3.8-flash",
+    "gemini-3.1-pro-preview",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+]
+_ACTIVE_GEMINI_MODEL: str | None = None
+
 POSITIVE_PROMPTS = [
     "a breathtaking award-winning travel landscape photograph with dramatic golden light",
     "an iconic temple, monument, volcano, rice terraces, waterfall, or stunning architecture",
@@ -214,12 +223,12 @@ def _default_clip_text_embed(texts: list[str]) -> np.ndarray:
     return mat / np.where(norms == 0, 1.0, norms)
 
 
-def _build_contact_sheet(img_paths: list[Path], cols: int = 4, rows: int = 4, cell: int = 240) -> bytes:
-    """Assemble des miniatures numérotées (1..N) sur une planche-contact sombre."""
+def _build_contact_sheet(img_paths: list[Path], cols: int = 4, rows: int = 4, cell: int = 300) -> bytes:
+    """Assemble des miniatures HD numérotées (1..N) sur une planche-contact sombre."""
     sheet = Image.new("RGB", (cols * cell, rows * cell), (12, 16, 23))
     draw = ImageDraw.Draw(sheet)
     try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 22)
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 24)
     except Exception:
         font = ImageFont.load_default()
 
@@ -228,23 +237,36 @@ def _build_contact_sheet(img_paths: list[Path], cols: int = 4, rows: int = 4, ce
         try:
             with Image.open(p) as im:
                 im = ImageOps.exif_transpose(im).convert("RGB")
-                im.thumbnail((cell - 8, cell - 8), Image.Resampling.BILINEAR)
+                im.thumbnail((cell - 8, cell - 8), Image.Resampling.LANCZOS)
                 ox = c * cell + (cell - im.width) // 2
                 oy = r * cell + (cell - im.height) // 2
                 sheet.paste(im, (ox, oy))
         except Exception:
             pass
         bx, by = c * cell + 6, r * cell + 6
-        draw.rectangle((bx, by, bx + 36, by + 28), fill=(229, 169, 60))
-        draw.text((bx + 6, by + 3), str(idx + 1), fill=(12, 16, 23), font=font)
+        draw.rectangle((bx, by, bx + 40, by + 30), fill=(212, 165, 72))
+        draw.text((bx + 7, by + 3), str(idx + 1), fill=(11, 13, 18), font=font)
 
     buf = io.BytesIO()
-    sheet.save(buf, format="JPEG", quality=82)
+    sheet.save(buf, format="JPEG", quality=88)
     return buf.getvalue()
 
 
+def _candidate_gemini_models() -> list[str]:
+    env_model = (os.environ.get("GEMINI_MODEL") or "").strip()
+    models: list[str] = []
+    if env_model:
+        models.append(env_model)
+    if _ACTIVE_GEMINI_MODEL and _ACTIVE_GEMINI_MODEL not in models:
+        models.append(_ACTIVE_GEMINI_MODEL)
+    for m in GEMINI_MODELS_PRIORITY:
+        if m not in models:
+            models.append(m)
+    return models
+
+
 def _call_gemini_json(session: requests.Session, api_key: str, prompt: str, jpeg_bytes: bytes) -> dict[str, Any] | None:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    global _ACTIVE_GEMINI_MODEL
     b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
     payload = {
         "contents": [{
@@ -255,24 +277,37 @@ def _call_gemini_json(session: requests.Session, api_key: str, prompt: str, jpeg
         }],
         "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
     }
-    for attempt in range(5):
-        try:
-            resp = session.post(url, json=payload, timeout=55)
-        except requests.RequestException:
-            if attempt < 4:
-                time.sleep(3 * (attempt + 1))
+    last_exc: Exception | None = None
+    for model_name in _candidate_gemini_models():
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        for attempt in range(4):
+            try:
+                resp = session.post(url, json=payload, timeout=65)
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                break
+            if resp.status_code in (400, 404):
+                # Modèle indisponible pour cette clé -> essayer le modèle suivant
+                last_exc = requests.HTTPError(f"{resp.status_code} on {model_name}", response=resp)
+                break
+            if resp.status_code in (429, 500, 502, 503, 504):
+                wait = min(20, 3 * (attempt + 1))
+                log.info("Gemini (%s) HTTP %s, nouvel essai %d/4 dans %ds...", model_name, resp.status_code, attempt + 1, wait)
+                time.sleep(wait)
+                last_exc = requests.HTTPError(f"{resp.status_code} on {model_name}", response=resp)
                 continue
-            raise
-        if resp.status_code in (429, 500, 502, 503, 504):
-            wait = min(20, 3 * (attempt + 1))
-            log.info("Gemini HTTP %s, nouvel essai %d/5 dans %ds...", resp.status_code, attempt + 1, wait)
-            time.sleep(wait)
-            continue
-        resp.raise_for_status()
-        txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-        m = re.search(r"\{.*\}", txt, re.DOTALL)
-        return json.loads(m.group(0) if m else txt)
-    resp.raise_for_status()
+            resp.raise_for_status()
+            if _ACTIVE_GEMINI_MODEL != model_name:
+                _ACTIVE_GEMINI_MODEL = model_name
+                log.info("Modèle Gemini actif sélectionné : %s", model_name)
+            txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            m = re.search(r"\{.*\}", txt, re.DOTALL)
+            return json.loads(m.group(0) if m else txt)
+    if last_exc is not None:
+        raise last_exc
     return None
 
 

@@ -756,6 +756,44 @@ def _pick_best_hero(rows: list[dict[str, Any]], img_dims: dict[int, tuple[int, i
     return best_idx
 
 
+def _build_clean_chapters(
+    rows: list[dict[str, Any]],
+    highlights: list[dict[str, Any]] | None = None,
+    min_chapter_photos: int = 4,
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Regroupe les photos en chapitres cohérents sans fragmentation ni micro-chapitres vides."""
+    # 1. Regrouper par libellé dans l'ordre de première apparition (évite les allers-retours Ubud -> A -> Ubud)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for r in rows:
+        lbl = _chapter_label(r, highlights)
+        if lbl not in grouped:
+            grouped[lbl] = []
+            order.append(lbl)
+        grouped[lbl].append(r)
+
+    raw_chapters = [(lbl, grouped[lbl]) for lbl in order]
+    if len(raw_chapters) <= 1:
+        return raw_chapters
+
+    # 2. Fusionner les micro-chapitres (< min_chapter_photos, hors Moments Clés ★) dans le chapitre voisin
+    merged: list[tuple[str, list[dict[str, Any]]]] = []
+    for lbl, items in raw_chapters:
+        is_hl = lbl.startswith("★ ")
+        if not is_hl and len(items) < min_chapter_photos and merged and not merged[-1][0].startswith("★ "):
+            merged[-1][1].extend(items)
+        else:
+            merged.append((lbl, list(items)))
+
+    # Si le tout premier chapitre est trop petit et suivi d'un chapitre normal, le fusionner dans le suivant
+    if len(merged) >= 2 and not merged[0][0].startswith("★ ") and len(merged[0][1]) < min_chapter_photos:
+        if not merged[1][0].startswith("★ "):
+            merged[1] = (merged[1][0], merged[0][1] + merged[1][1])
+            merged.pop(0)
+
+    return merged
+
+
 def _build_html(
     country_name: str,
     period_str: str,
@@ -835,13 +873,16 @@ def _build_html(
 
     # ---------- 3. Chapitres & Galeries ----------
     page_num = 2
+    last_was_chapter_open = False
     for ch_idx, (ch_title, ch_rows) in enumerate(chapters, start=1):
         is_special_hl = ch_title.startswith("★ ")
         ed = editorials.get(ch_title) or {}
         working_rows = list(ch_rows)
 
-        # Ouverture de chapitre
-        if len(working_rows) >= 4 or is_special_hl:
+        # Ouverture de chapitre UNIQUEMENT si assez de photos pour avoir une vraie galerie derrière
+        # et JAMAIS deux ouvertures de chapitre consécutives !
+        can_open = (len(working_rows) >= 4 or (is_special_hl and len(working_rows) >= 2)) and not last_was_chapter_open
+        if can_open:
             h_idx = _pick_best_hero(working_rows, img_dims)
             hero = working_rows.pop(h_idx)
             hero_uri = img_uris.get(int(hero["fileid"]), "")
@@ -884,12 +925,14 @@ def _build_html(
                 </div>
                 """)
             page_num += 1
+            last_was_chapter_open = True
 
         # Pages de galerie Dark Luxury
         idx = 0
         n = len(working_rows)
         layout_cycle = 0
         while idx < n:
+            last_was_chapter_open = False
             rem = n - idx
             r0 = working_rows[idx]
             page_num += 1
@@ -1039,15 +1082,7 @@ def build_country_pdf_pro(
         return 0
     step_descriptions = step_descriptions or {}
 
-    chapters: list[tuple[str, list[dict[str, Any]]]] = []
-    cur_label: str | None = None
-    for r in rows:
-        lbl = _chapter_label(r, highlights)
-        if lbl != cur_label:
-            chapters.append((lbl, [r]))
-            cur_label = lbl
-        else:
-            chapters[-1][1].append(r)
+    chapters = _build_clean_chapters(rows, highlights=highlights, min_chapter_photos=4)
 
     editorials = generate_chapter_editorials_gemini(
         country_name=country_name,
