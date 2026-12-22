@@ -46,12 +46,74 @@ POSITIVE_PROMPTS = [
 ]
 
 NEGATIVE_PROMPTS = [
-    "a boring accidental snapshot of a floor, road, pavement, wall, ceiling, or feet",
+    "a boring accidental snapshot of a floor, road, pavement, concrete steps, wall, ceiling, or feet",
     "a tourist sign, map board, menu, receipt, ticket, price list, or text document",
     "a messy hotel room, bed, suitcase, airport gate, car dashboard, or bus interior",
     "an ordinary close-up of food on a plate, drink cup, or restaurant table",
     "an uninteresting blurry crowd, backs of people's heads, or poorly framed dull snapshot",
+    "an empty blue sky with clouds and no landscape, no monument, and no human subject",
+    "dull weeds, bushes, backyard concrete wall, fence, or mundane greenery with no interest",
 ]
+
+
+def _phash_distance(h1: str | None, h2: str | None) -> int | None:
+    """Distance de Hamming entre deux pHash hexadécimaux 64 bits valides."""
+    if not h1 or not h2:
+        return None
+    try:
+        v1, v2 = int(h1, 16), int(h2, 16)
+        # Ignorer les pHash dégénérés / synthétiques à très faible entropie
+        if v1.bit_count() < 8 or v2.bit_count() < 8:
+            return None
+        return (v1 ^ v2).bit_count()
+    except Exception:
+        return None
+
+
+def _parse_ts(iso_str: str | None) -> float | None:
+    if not iso_str or len(iso_str) < 19:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(iso_str.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def _is_near_duplicate(
+    row: dict[str, Any],
+    chosen: list[dict[str, Any]],
+    img_vecs: dict[int, np.ndarray],
+    max_cosine: float = 0.78,
+    max_phash_dist: int = 10,
+    burst_seconds: float = 45.0,
+) -> bool:
+    """Détecte les doublons visuels (pHash), sémantiques (CLIP) et rafales temporelles (selfies/rafales)."""
+    fid = int(row["fileid"])
+    v = img_vecs.get(fid)
+    ph = row.get("phash")
+    ts = _parse_ts(row.get("taken_at")) if row.get("taken_source") in ("exif", "filename") else None
+
+    for prev in chosen:
+        pfid = int(prev["fileid"])
+        # 1. pHash quasi-identique (même cadrage / même photo légèrement recadrée)
+        pdist = _phash_distance(ph, prev.get("phash"))
+        if pdist is not None and pdist <= max_phash_dist:
+            return True
+
+        # 2. Similarité sémantique CLIP trop élevée
+        pv = img_vecs.get(pfid)
+        cos = float(np.dot(v, pv)) if (v is not None and pv is not None) else None
+        if cos is not None and cos > max_cosine:
+            return True
+
+        # 3. Rafale temporelle (<= 45s d'écart : ex. 2 selfies ou 2 poses au même endroit)
+        if ts is not None:
+            pts = _parse_ts(prev.get("taken_at")) if prev.get("taken_source") in ("exif", "filename") else None
+            if pts is not None and abs(ts - pts) <= burst_seconds:
+                if (cos is not None and cos > 0.68) or (pdist is not None and pdist <= 16) or (cos is None and pdist is None):
+                    return True
+    return False
 
 
 def match_highlight(row: dict[str, Any], highlights: list[dict[str, Any]] | None) -> dict[str, Any] | None:
@@ -193,15 +255,24 @@ def _call_gemini_json(session: requests.Session, api_key: str, prompt: str, jpeg
         }],
         "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
     }
-    for attempt in range(3):
-        resp = session.post(url, json=payload, timeout=50)
-        if resp.status_code == 429:
-            time.sleep(4 * (attempt + 1))
+    for attempt in range(5):
+        try:
+            resp = session.post(url, json=payload, timeout=55)
+        except requests.RequestException:
+            if attempt < 4:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise
+        if resp.status_code in (429, 500, 502, 503, 504):
+            wait = min(20, 3 * (attempt + 1))
+            log.info("Gemini HTTP %s, nouvel essai %d/5 dans %ds...", resp.status_code, attempt + 1, wait)
+            time.sleep(wait)
             continue
         resp.raise_for_status()
         txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
         m = re.search(r"\{.*\}", txt, re.DOTALL)
         return json.loads(m.group(0) if m else txt)
+    resp.raise_for_status()
     return None
 
 
@@ -212,9 +283,11 @@ def _refine_with_gemini_art_director(
     api_key: str,
     highlights: list[dict[str, Any]] | None = None,
     favorite_ids: set[int] | None = None,
+    img_vecs: dict[int, np.ndarray] | None = None,
 ) -> list[dict[str, Any]]:
     """Gemini 2.5 Flash sélectionne les photos comme un vrai directeur artistique humain."""
     favorite_ids = favorite_ids or set()
+    img_vecs = img_vecs or {}
     valid = [r for r in candidates if int(r["fileid"]) in thumb_map]
     if len(valid) <= target_count:
         return valid
@@ -247,12 +320,13 @@ def _refine_with_gemini_art_director(
         )
         sheet_jpg = _build_contact_sheet([thumb_map[int(r["fileid"])] for r in batch], cols=4, rows=4)
         prompt = (
-            f"Tu es directeur artistique d'un beau livre photo de voyage (style National Geographic). "
+            f"Tu es directeur artistique d'un beau livre photo de voyage (style National Geographic / Taschen). "
             f"Voici une planche-contact de {len(batch)} photos numérotées de 1 à {len(batch)}.{hl_note} "
-            f"Choisis UNIQUEMENT les {per_sheet_max} meilleures photos maximum : "
-            f"privilégie les moments humains émouvants (sourires, enfants, famille, fêtes), les paysages grandioses, "
-            f"la belle lumière, les temples/architectures et la faune. "
-            f"Écarte impitoyablement toute photo banale, répétitive, mal cadrée, panneau, sol, chambre d'hôtel, foule de dos ou plat ordinaire. "
+            f"Choisis UNIQUEMENT les {per_sheet_max} meilleures photos maximum (tu peux en choisir MOINS si les autres sont banales). "
+            f"RÈGLES STRICTES :\n"
+            f"1. ZÉRO DOUBLON : si 2 photos montrent la même scène, le même selfie ou les mêmes personnes au même endroit, garde UNIQUEMENT la meilleure des deux !\n"
+            f"2. PRIVILÉGIE : les beaux portraits/sourires/famille, les paysages spectaculaires, la belle lumière, les temples, l'architecture, la faune.\n"
+            f"3. ÉCARTE IMPITOYABLEMENT : ciel vide sans sujet, muret/escalier/buissons/herbes sans intérêt, photo mal cadrée, panneau, sol, chambre d'hôtel, foule de dos, plat ordinaire.\n"
             f"Réponds UNIQUEMENT en JSON strict : {{\"keep\": [1, 4, 9], \"hero\": 4}}"
         )
         try:
@@ -270,9 +344,28 @@ def _refine_with_gemini_art_director(
             fallback = sorted(batch, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True)[:per_sheet_max]
             chosen.extend(fallback)
 
-    log.info("Directeur Artistique Gemini Vision : %d -> %d photos retenues (+ %d favoris)", len(shortlist), len(chosen) - len(pinned_favs), len(pinned_favs))
-    chosen.sort(key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
-    return chosen[:target_count]
+    # Passe finale anti-doublons stricte (pHash + CLIP + rafale 45s) en gardant toujours la meilleure note
+    ranked_chosen = sorted(
+        chosen,
+        key=lambda r: (1 if int(r["fileid"]) in favorite_ids else 0, float(r.get("ai_score") or 0.0)),
+        reverse=True,
+    )
+    deduped: list[dict[str, Any]] = []
+    for rec in ranked_chosen:
+        fid = int(rec["fileid"])
+        if fid not in favorite_ids and _is_near_duplicate(rec, deduped, img_vecs, max_cosine=0.79, max_phash_dist=10, burst_seconds=45.0):
+            continue
+        deduped.append(rec)
+
+    log.info(
+        "Directeur Artistique Gemini Vision : %d -> %d photos retenues (%d doublons retirés, + %d favoris)",
+        len(shortlist),
+        len(deduped) - len(pinned_favs),
+        len(chosen) - len(deduped),
+        len(pinned_favs),
+    )
+    deduped.sort(key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
+    return deduped[:target_count]
 
 
 def generate_chapter_editorials_gemini(
@@ -333,7 +426,7 @@ def curate_country_photos_ai(
     pcloud_host: str = "https://eapi.pcloud.com",
     publink_code: str | None = None,
     max_candidates_for_clip: int = 1600,
-    max_cosine_in_chapter: float = 0.84,
+    max_cosine_in_chapter: float = 0.78,
     highlights: list[dict[str, Any]] | None = None,
     favorite_names: set[str] | None = None,
     image_embedder: Callable[[list[Path]], np.ndarray] | None = None,
@@ -442,6 +535,7 @@ def curate_country_photos_ai(
                         return _refine_with_gemini_art_director(
                             selected_mmr, tmap, target_count, gemini_key,
                             highlights=highlights, favorite_ids=favorite_ids,
+                            img_vecs=img_vecs,
                         )
                     return selected_mmr[:target_count]
         except ImportError:
@@ -536,8 +630,8 @@ def _select_diverse_by_chapter(
                 if fid in img_vecs:
                     chosen_vecs.append(img_vecs[fid])
 
-        # 2. Compléter le quota avec diversité sémantique MMR
-        for sim_limit, enforce_day in ((max_cosine_in_chapter, True), (0.91, False)):
+        # 2. Compléter le quota avec diversité sémantique MMR + anti-doublons pHash & rafale 45s
+        for sim_limit, enforce_day in ((max_cosine_in_chapter, True), (min(0.83, max_cosine_in_chapter + 0.05), False)):
             for r in ranked:
                 if len(chosen) >= quota:
                     break
@@ -547,10 +641,9 @@ def _select_diverse_by_chapter(
                 day = (r.get("taken_at") or "")[:10]
                 if enforce_day and day and day_counts[day] >= soft_day_cap:
                     continue
+                if _is_near_duplicate(r, chosen, img_vecs, max_cosine=sim_limit, max_phash_dist=10, burst_seconds=45.0):
+                    continue
                 v = img_vecs.get(fid)
-                if v is not None and chosen_vecs and sim_limit < 1.0:
-                    if max(float(np.dot(v, prev)) for prev in chosen_vecs) > sim_limit:
-                        continue
                 r_copy = dict(r)
                 r_copy["ai_score"] = ai_scores.get(fid, float(r.get("quality_score") or 0.0))
                 chosen.append(r_copy)
