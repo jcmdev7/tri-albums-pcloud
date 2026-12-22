@@ -1,17 +1,19 @@
 """Générateur de Livres Photo Pro — Édition HTML/CSS éditorial (WeasyPrint).
 
 Rendu de niveau éditeur de livre photo (style National Geographic / beau livre) :
-- Vraies polices éditoriales (Playfair Display pour les titres, Inter pour le corps)
-- Grilles magazine variées : pleine page, diptyque asymétrique, triptyque, grille 2x2
+- Polices éditoriales système (DejaVu Serif pour les titres, DejaVu Sans pour le corps)
+- Mise en page magazine variée via Flexbox (compatible WeasyPrint) :
+  * Pleine page cinéma, diptyque, triptyque, grille 2x2
 - Ouvertures de chapitre immersives (photo hero plein cadre + titre + intro éditoriale)
 - Carte satellite HD intégrée avec légende numérotée
-- Pas de rognage des photos (fit centré sur fond sombre)
+- Pas de rognage des photos (fit centré, fond sombre)
 - Contexte événementiel : anniversaires, moments clés, légendes par chapitre
-- Doublons éliminés par la curation IA en amont (ai_curator.py)
+- Images embarquées en base64 (évite les problèmes de fichiers temporaires)
 """
 
 from __future__ import annotations
 
+import base64
 import logging
 import re
 import tempfile
@@ -32,8 +34,6 @@ from .resolver import sanitize_folder_segment
 log = logging.getLogger("book_pdf_pro")
 
 PAGE_W, PAGE_H = landscape(A4)  # 297 x 210 mm
-PAGE_W_PX = int(PAGE_W / 25.4 * 96)   # ~1122 px à 96 DPI
-PAGE_H_PX = int(PAGE_H / 25.4 * 96)   # ~794 px à 96 DPI
 
 # Palette éditoriale « National Geographic »
 COL_BG = "#0A0E17"        # Fond charbon très profond
@@ -103,6 +103,25 @@ def _caption_for(row: dict[str, Any]) -> str:
     return " · ".join(p for p in (place, d) if p)
 
 
+def _img_to_data_uri(path: Path) -> str:
+    """Encode une image en data URI base64 pour l'embarquer dans le HTML."""
+    try:
+        data = path.read_bytes()
+        b64 = base64.b64encode(data).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}"
+    except Exception as exc:
+        log.warning("Impossible d'encoder l'image %s : %s", path, exc)
+        return ""
+
+
+def _photo_img(row: dict[str, Any], img_data_uris: dict[int, str]) -> str:
+    """Retourne la balise  pour une photo, ou chaîne vide si indisponible."""
+    uri = img_data_uris.get(int(row["fileid"]), "")
+    if uri:
+        return f'<img src="{uri}" alt="photo">'
+    return ""
+
+
 # ------------------------------------------------------------------ Template HTML/CSS
 
 def _build_css() -> str:
@@ -113,54 +132,31 @@ def _build_css() -> str:
         background: {COL_BG};
     }}
 
-    * {{
-        box-sizing: border-box;
-        margin: 0;
-        padding: 0;
-    }}
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
 
     html, body {{
         width: {PAGE_W}mm;
         height: {PAGE_H}mm;
         background: {COL_BG};
         color: {COL_TEXT};
-        font-family: 'Inter', 'Helvetica Neue', Arial, sans-serif;
+        font-family: 'DejaVu Sans', sans-serif;
         font-size: 10px;
         line-height: 1.4;
-        -weasy-hyphens: auto;
-        hyphens: auto;
-        text-align: left;
     }}
 
-    /* Polices éditoriales */
     @font-face {{
-        font-family: 'Playfair Display';
-        font-style: normal;
-        font-weight: 400;
-        src: local('Playfair Display'), local('PlayfairDisplay-Regular');
+        font-family: 'DejaVu Serif';
+        src: local('DejaVu Serif');
     }}
     @font-face {{
-        font-family: 'Playfair Display';
-        font-style: bold;
+        font-family: 'DejaVu Serif';
         font-weight: 700;
-        src: local('Playfair Display Bold'), local('PlayfairDisplay-Bold');
+        src: local('DejaVu Serif Bold');
     }}
     @font-face {{
-        font-family: 'Playfair Display';
+        font-family: 'DejaVu Serif';
         font-style: italic;
-        font-weight: 400;
-        src: local('Playfair Display Italic'), local('PlayfairDisplay-Italic');
-    }}
-    @font-face {{
-        font-family: 'Inter';
-        font-style: normal;
-        font-weight: 400;
-        src: local('Inter'), local('Inter-Regular');
-    }}
-    @font-face {{
-        font-family: 'Inter';
-        font-weight: 700;
-        src: local('Inter Bold'), local('Inter-Bold');
+        src: local('DejaVu Serif Italic');
     }}
 
     .page {{
@@ -172,9 +168,7 @@ def _build_css() -> str:
         overflow: hidden;
     }}
 
-    .page:last-child {{
-        page-break-after: avoid;
-    }}
+    .page:last-child {{ page-break-after: avoid; }}
 
     /* ========== COUVERTURE ========== */
     .cover {{
@@ -211,7 +205,7 @@ def _build_css() -> str:
 
     .cover .tag {{
         display: inline-block;
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 9px;
         font-weight: 700;
         letter-spacing: 2px;
@@ -221,7 +215,7 @@ def _build_css() -> str:
     }}
 
     .cover .title {{
-        font-family: 'Playfair Display';
+        font-family: 'DejaVu Serif';
         font-size: 42px;
         font-weight: 700;
         color: {COL_TEXT};
@@ -230,7 +224,7 @@ def _build_css() -> str:
     }}
 
     .cover .subtitle {{
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 13px;
         color: #CBD5E1;
         line-height: 1.5;
@@ -261,7 +255,7 @@ def _build_css() -> str:
     }}
 
     .map-page .tag {{
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 8px;
         font-weight: 700;
         letter-spacing: 1.5px;
@@ -271,7 +265,7 @@ def _build_css() -> str:
     }}
 
     .map-page .country-title {{
-        font-family: 'Playfair Display';
+        font-family: 'DejaVu Serif';
         font-size: 24px;
         font-weight: 700;
         color: {COL_TEXT};
@@ -313,7 +307,7 @@ def _build_css() -> str:
     }}
 
     .map-page .legend-title {{
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 9px;
         font-weight: 700;
         letter-spacing: 1px;
@@ -327,34 +321,41 @@ def _build_css() -> str:
         page-break-inside: avoid;
     }}
 
+    .map-page .stop-row {{
+        display: flex;
+        align-items: center;
+        margin-bottom: 1mm;
+    }}
+
     .map-page .stop-number {{
         display: inline-block;
         width: 6mm; height: 6mm;
         background: {COL_GOLD};
         color: {COL_BG};
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 8px;
         font-weight: 700;
         text-align: center;
         line-height: 6mm;
         border-radius: 50%;
         margin-right: 3mm;
-        vertical-align: middle;
+        flex-shrink: 0;
     }}
 
     .map-page .stop-name {{
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 8.5px;
         font-weight: 700;
         color: {COL_TEXT};
-        vertical-align: middle;
-        display: inline-block;
         max-width: 38mm;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
     }}
 
     .map-page .stop-date {{
-        float: right;
-        font-family: 'Inter';
+        margin-left: auto;
+        font-family: 'DejaVu Sans';
         font-size: 7px;
         color: {COL_MUTED};
         font-style: italic;
@@ -395,7 +396,7 @@ def _build_css() -> str:
 
     .chapter-open .chapter-tag {{
         display: inline-block;
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 8.5px;
         font-weight: 700;
         letter-spacing: 1.5px;
@@ -405,7 +406,7 @@ def _build_css() -> str:
     }}
 
     .chapter-open .chapter-title {{
-        font-family: 'Playfair Display';
+        font-family: 'DejaVu Serif';
         font-size: 30px;
         font-weight: 700;
         color: {COL_TEXT};
@@ -415,7 +416,7 @@ def _build_css() -> str:
     }}
 
     .chapter-open .intro {{
-        font-family: 'Playfair Display';
+        font-family: 'DejaVu Serif';
         font-size: 12px;
         font-style: italic;
         color: #E2E8F0;
@@ -426,7 +427,7 @@ def _build_css() -> str:
     .chapter-open .hero-caption {{
         position: absolute;
         bottom: 16mm; right: 20mm;
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 8px;
         font-weight: 700;
         letter-spacing: 0.5px;
@@ -453,7 +454,7 @@ def _build_css() -> str:
     }}
 
     .gallery-page .page-title {{
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 8px;
         font-weight: 700;
         letter-spacing: 1px;
@@ -461,67 +462,72 @@ def _build_css() -> str:
         color: {COL_GOLD};
     }}
 
-    .gallery-page .page-subtitle {{
-        font-family: 'Inter';
-        font-size: 10px;
-        color: {COL_TEXT};
-        margin-top: 1mm;
-    }}
-
     .gallery-page .page-number {{
         position: absolute;
         bottom: 8mm; left: 50%;
         transform: translateX(-50%);
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 8px;
         color: {COL_MUTED};
     }}
 
-    .grid {{
-        display: grid;
+    /* Layouts via Flexbox (compatible WeasyPrint, pas de CSS Grid) */
+    .gallery-layout {{
+        display: flex;
+        flex-wrap: wrap;
         gap: 5mm;
         width: 100%;
         height: calc(100% - 24mm);
     }}
 
-    .grid.full {{ grid-template-columns: 1fr; }}
-    .grid.diptyque {{ grid-template-columns: 58% 42%; }}
-    .grid.diptyque-eq {{ grid-template-columns: 50% 50%; }}
-    .grid.triptyque {{
-        grid-template-columns: 55% 45%;
-        grid-template-rows: 50% 50%;
-    }}
-    .grid.quad {{ grid-template-columns: 50% 50%; grid-template-rows: 50% 50%; }}
+    .gallery-layout.full {{ flex-direction: column; }}
+    .gallery-layout.diptyque {{ flex-direction: row; }}
+    .gallery-layout.triptyque {{ flex-direction: row; }}
+    .gallery-layout.quad {{ flex-direction: row; flex-wrap: wrap; }}
 
     .photo-cell {{
         position: relative;
         background: #06080D;
         border: 0.5px solid {COL_BORDER};
         overflow: hidden;
+        flex: 1 1 0;
     }}
 
     .photo-cell img {{
         width: 100%; height: 100%;
         object-fit: contain;
         background: #06080D;
+        display: block;
     }}
 
-    .photo-cell.triptyque-left {{ grid-column: 1; grid-row: 1 / span 2; }}
-    .photo-cell.triptyque-top {{ grid-column: 2; grid-row: 1; }}
-    .photo-cell.triptyque-bottom {{ grid-column: 2; grid-row: 2; }}
+    .photo-cell.full {{ flex-basis: 100%; height: 100%; }}
+    .photo-cell.diptyque {{ flex-basis: calc(50% - 2.5mm); height: 100%; }}
+    .photo-cell.quad {{ flex-basis: calc(50% - 2.5mm); height: calc(50% - 2.5mm); }}
+    .photo-cell.triptyque-left {{ flex-basis: 55%; height: 100%; }}
+    .photo-cell.triptyque-right-top {{ flex-basis: 45%; height: calc(50% - 2.5mm); }}
+    .photo-cell.triptyque-right-bottom {{ flex-basis: 45%; height: calc(50% - 2.5mm); }}
 
     .photo-caption {{
         position: absolute;
         bottom: 0; left: 0; right: 0;
         padding: 2mm 3mm;
         background: linear-gradient(to top, rgba(10,14,23,0.85) 0%, transparent 100%);
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 7px;
         color: {COL_MUTED};
         line-height: 1.3;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+    }}
+
+    /* Triptyque : conteneur droit avec deux photos empilées */
+    .triptyque-right {{
+        display: flex;
+        flex-direction: column;
+        gap: 5mm;
+        flex-basis: 45%;
+        height: 100%;
     }}
 
     /* ========== CLÔTURE ========== */
@@ -547,7 +553,7 @@ def _build_css() -> str:
     }}
 
     .closing .country-title {{
-        font-family: 'Playfair Display';
+        font-family: 'DejaVu Serif';
         font-size: 30px;
         font-weight: 700;
         color: {COL_TEXT};
@@ -556,14 +562,14 @@ def _build_css() -> str:
     }}
 
     .closing .period {{
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 12px;
         color: {COL_MUTED};
         margin-bottom: 4mm;
     }}
 
     .closing .stats {{
-        font-family: 'Inter';
+        font-family: 'DejaVu Sans';
         font-size: 9.5px;
         color: {COL_TEXT};
     }}
@@ -574,8 +580,8 @@ def _build_html(
     country_name: str,
     period_str: str,
     chapters: list[tuple[str, list[dict[str, Any]]]],
-    img_map: dict[int, Path],
-    map_png_path: str | None,
+    img_data_uris: dict[int, str],
+    map_data_uri: str | None,
     stops: list[dict[str, Any]],
     editorials: dict[str, dict[str, str]],
     page_num: int = 0,
@@ -587,8 +593,10 @@ def _build_html(
     # ---------- Couverture ----------
     cover_row = chapters[0][1][0] if chapters else None
     cover_img = ""
-    if cover_row and int(cover_row["fileid"]) in img_map:
-        cover_img = f'<img class="bg-image" src="file://{img_map[int(cover_row["fileid"])].resolve()}" alt="couverture">'
+    if cover_row:
+        cover_uri = img_data_uris.get(int(cover_row["fileid"]), "")
+        if cover_uri:
+            cover_img = f'<img class="bg-image" src="{cover_uri}" alt="couverture">'
 
     pages_html.append(f"""
     <div class="page cover">
@@ -607,9 +615,7 @@ def _build_html(
     """)
 
     # ---------- Carte ----------
-    map_img_html = ""
-    if map_png_path:
-        map_img_html = f'<img src="file://{Path(map_png_path).resolve()}" alt="carte">'
+    map_img_html = f'<img src="{map_data_uri}" alt="carte">' if map_data_uri else ""
 
     stops_html = ""
     if stops:
@@ -617,18 +623,22 @@ def _build_html(
             d_label = _format_date_fr(s.get("start_date"))
             stops_html += f"""
             <div class="stop">
-                <span class="stop-number">{s['num']}</span>
-                <span class="stop-name">{s['name'][:26]}</span>
-                <span class="stop-date">{d_label[:16]}</span>
+                <div class="stop-row">
+                    <span class="stop-number">{s['num']}</span>
+                    <span class="stop-name">{s['name'][:26]}</span>
+                    <span class="stop-date">{d_label[:16]}</span>
+                </div>
             </div>
             """
     else:
         for idx, (ch_name, items) in enumerate(chapters[:16], start=1):
             stops_html += f"""
             <div class="stop">
-                <span class="stop-number">{idx:02d}</span>
-                <span class="stop-name">{ch_name[:26]}</span>
-                <span class="stop-date">{len(items)} photos</span>
+                <div class="stop-row">
+                    <span class="stop-number">{idx:02d}</span>
+                    <span class="stop-name">{ch_name[:26]}</span>
+                    <span class="stop-date">{len(items)} photos</span>
+                </div>
             </div>
             """
 
@@ -655,9 +665,8 @@ def _build_html(
         # Ouverture de chapitre (pleine page hero) pour les chapitres >= 5 photos ou Moments Clés
         if len(ch_rows) >= 5 or is_special_hl:
             hero = ch_rows[0]
-            hero_img = ""
-            if int(hero["fileid"]) in img_map:
-                hero_img = f'<img class="hero-image" src="file://{img_map[int(hero["fileid"])].resolve()}" alt="hero">'
+            hero_uri = img_data_uris.get(int(hero["fileid"]), "")
+            hero_img = f'<img class="hero-image" src="{hero_uri}" alt="hero">' if hero_uri else ""
 
             tag_line = f"Moment Clé &nbsp;·&nbsp; Chapitre {ch_idx:02d}" if is_special_hl else f"Chapitre {ch_idx:02d}"
             if ed.get("subtitle"):
@@ -686,22 +695,19 @@ def _build_html(
         layout_cycle = 0
         while idx < n:
             rem = n - idx
-            page_classes = ["page", "gallery-page"]
 
             # Déterminer la mise en page
             if rem == 1 or (ch_rows[idx].get("is_favorite") and _is_landscape(ch_rows[idx])):
                 # Pleine page
                 r0 = ch_rows[idx]
-                img_html = ""
-                if int(r0["fileid"]) in img_map:
-                    img_html = f'<img src="file://{img_map[int(r0["fileid"])].resolve()}" alt="photo">'
+                img_html = _photo_img(r0, img_data_uris)
                 pages_html.append(f"""
-                <div class="page gallery-page" style="padding: 12mm 14mm;">
+                <div class="page gallery-page">
                     <div class="page-header">
                         <div class="page-title">{ch_title}</div>
                     </div>
-                    <div class="grid full">
-                        <div class="photo-cell">{img_html}
+                    <div class="gallery-layout full">
+                        <div class="photo-cell full">{img_html}
                             <div class="photo-caption">{_caption_for(r0)}</div>
                         </div>
                     </div>
@@ -712,29 +718,20 @@ def _build_html(
                 idx += 1
             elif rem == 2 or (layout_cycle % 4 == 0 and rem >= 2):
                 # Diptyque
-                w1_is_land = _is_landscape(ch_rows[idx])
-                w2_is_land = _is_landscape(ch_rows[idx + 1]) if idx + 1 < n else False
-                if w1_is_land and not w2_is_land:
-                    grid_class = "diptyque"
-                else:
-                    grid_class = "diptyque-eq"
-
                 cells = ""
                 for k in (0, 1):
                     if idx + k >= n:
                         break
                     rk = ch_rows[idx + k]
-                    img_html = ""
-                    if int(rk["fileid"]) in img_map:
-                        img_html = f'<img src="file://{img_map[int(rk["fileid"])].resolve()}" alt="photo">'
-                    cells += f'<div class="photo-cell">{img_html}<div class="photo-caption">{_caption_for(rk)}</div></div>'
+                    img_html = _photo_img(rk, img_data_uris)
+                    cells += f'<div class="photo-cell diptyque">{img_html}<div class="photo-caption">{_caption_for(rk)}</div></div>'
 
                 pages_html.append(f"""
-                <div class="page gallery-page" style="padding: 12mm 14mm;">
+                <div class="page gallery-page">
                     <div class="page-header">
                         <div class="page-title">{ch_title}</div>
                     </div>
-                    <div class="grid {grid_class}">
+                    <div class="gallery-layout diptyque">
                         {cells}
                     </div>
                     <div class="page-number">— {page_num + 1} —</div>
@@ -743,22 +740,29 @@ def _build_html(
                 page_num += 1
                 idx += 2
             elif rem == 3 or (layout_cycle % 4 == 1 and rem >= 3):
-                # Triptyque
+                # Triptyque : 1 grande à gauche + 2 empilées à droite
                 r0, r1, r2 = ch_rows[idx], ch_rows[idx + 1], ch_rows[idx + 2]
-                imgs = ""
-                for rk, cls in ((r0, "triptyque-left"), (r1, "triptyque-top"), (r2, "triptyque-bottom")):
-                    img_html = ""
-                    if int(rk["fileid"]) in img_map:
-                        img_html = f'<img src="file://{img_map[int(rk["fileid"])].resolve()}" alt="photo">'
-                    imgs += f'<div class="photo-cell {cls}">{img_html}<div class="photo-caption">{_caption_for(rk)}</div></div>'
+                img0 = _photo_img(r0, img_data_uris)
+                img1 = _photo_img(r1, img_data_uris)
+                img2 = _photo_img(r2, img_data_uris)
 
                 pages_html.append(f"""
-                <div class="page gallery-page" style="padding: 12mm 14mm;">
+                <div class="page gallery-page">
                     <div class="page-header">
                         <div class="page-title">{ch_title}</div>
                     </div>
-                    <div class="grid triptyque">
-                        {imgs}
+                    <div class="gallery-layout triptyque">
+                        <div class="photo-cell triptyque-left">{img0}
+                            <div class="photo-caption">{_caption_for(r0)}</div>
+                        </div>
+                        <div class="triptyque-right">
+                            <div class="photo-cell triptyque-right-top">{img1}
+                                <div class="photo-caption">{_caption_for(r1)}</div>
+                            </div>
+                            <div class="photo-cell triptyque-right-bottom">{img2}
+                                <div class="photo-caption">{_caption_for(r2)}</div>
+                            </div>
+                        </div>
                     </div>
                     <div class="page-number">— {page_num + 1} —</div>
                 </div>
@@ -768,16 +772,14 @@ def _build_html(
             elif layout_cycle % 4 == 2 and _is_landscape(ch_rows[idx]) and rem >= 5:
                 # Pause respiration : pleine page
                 r0 = ch_rows[idx]
-                img_html = ""
-                if int(r0["fileid"]) in img_map:
-                    img_html = f'<img src="file://{img_map[int(r0["fileid"])].resolve()}" alt="photo">'
+                img_html = _photo_img(r0, img_data_uris)
                 pages_html.append(f"""
-                <div class="page gallery-page" style="padding: 12mm 14mm;">
+                <div class="page gallery-page">
                     <div class="page-header">
                         <div class="page-title">{ch_title}</div>
                     </div>
-                    <div class="grid full">
-                        <div class="photo-cell">{img_html}
+                    <div class="gallery-layout full">
+                        <div class="photo-cell full">{img_html}
                             <div class="photo-caption">{_caption_for(r0)}</div>
                         </div>
                     </div>
@@ -793,17 +795,15 @@ def _build_html(
                     if idx + k >= n:
                         break
                     rk = ch_rows[idx + k]
-                    img_html = ""
-                    if int(rk["fileid"]) in img_map:
-                        img_html = f'<img src="file://{img_map[int(rk["fileid"])].resolve()}" alt="photo">'
-                    cells += f'<div class="photo-cell">{img_html}<div class="photo-caption">{_caption_for(rk)}</div></div>'
+                    img_html = _photo_img(rk, img_data_uris)
+                    cells += f'<div class="photo-cell quad">{img_html}<div class="photo-caption">{_caption_for(rk)}</div></div>'
 
                 pages_html.append(f"""
-                <div class="page gallery-page" style="padding: 12mm 14mm;">
+                <div class="page gallery-page">
                     <div class="page-header">
                         <div class="page-title">{ch_title}</div>
                     </div>
-                    <div class="grid quad">
+                    <div class="gallery-layout quad">
                         {cells}
                     </div>
                     <div class="page-number">— {page_num + 1} —</div>
@@ -877,7 +877,7 @@ def build_country_pdf_pro(
         else:
             chapters[-1][1].append(r)
 
-    # Rédaction éditoriale IA (Gemini)
+    # Rédaction éditoriale IA (Gemini) — gracieux si pas de clé
     editorials = generate_chapter_editorials_gemini(
         country_name=country_name,
         chapters=chapters,
@@ -887,8 +887,8 @@ def build_country_pdf_pro(
 
     period_str = _format_period_fr([r.get("taken_at") or "" for r in rows if r.get("taken_source") in ("exif", "filename")])
 
-    # Carte HD
-    map_png_path = None
+    # Carte HD — encodée en base64 pour éviter les problèmes de fichiers temporaires
+    map_data_uri = None
     stops: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="map_hd_pro_") as mtmp:
         map_png = Path(mtmp) / "map_hd.png"
@@ -899,29 +899,41 @@ def build_country_pdf_pro(
             polarsteps_trace=polarsteps_trace,
             offline_fallback=offline_map,
         )
-        map_png_path = str(map_png)
+        map_data_uri = _img_to_data_uri(map_png)
+
+    # Encoder toutes les images en base64 (évite les problèmes de fichiers temporaires supprimés)
+    img_data_uris: dict[int, str] = {}
+    for fid, p in img_map.items():
+        uri = _img_to_data_uri(p)
+        if uri:
+            img_data_uris[fid] = uri
 
     # Construire HTML
     html = _build_html(
         country_name=country_name,
         period_str=period_str,
         chapters=chapters,
-        img_map=img_map,
-        map_png_path=map_png_path,
+        img_data_uris=img_data_uris,
+        map_data_uri=map_data_uri,
         stops=stops,
         editorials=editorials,
     )
 
-    # Rendu PDF via WeasyPrint
-    HTML(string=html, base_url=".").write_pdf(str(output_pdf))
+    # Rendu PDF via WeasyPrint (base_url="" pour éviter les problèmes de résolution de chemins)
+    HTML(string=html, base_url="").write_pdf(str(output_pdf))
 
-    # Compter les pages (approximation : une page HTML = une page PDF)
-    return len(chapters) + 2 + sum(
-        1 if (len(items) >= 5 or items[0].get("is_favorite") and _is_landscape(items[0])) else 0
-        for _, items in chapters
-    ) + sum(
-        max(1, (len(items) + 3) // 4) for _, items in chapters
-    )
+    # Estimation du nombre de pages
+    total_pages = 2  # couverture + carte
+    for _, items in chapters:
+        hero_shown = len(items) >= 5 or (items and items[0].get("is_favorite") and _is_landscape(items[0]))
+        if hero_shown:
+            total_pages += 1  # page d'ouverture hero
+        remaining = len(items) - (1 if hero_shown else 0)
+        if remaining > 0:
+            total_pages += max(1, (remaining + 3) // 4)  # pages de galerie (max 4 photos/page)
+    total_pages += 1  # clôture
+
+    return total_pages
 
 
 def build_books_for_countries_pro(
@@ -941,6 +953,9 @@ def build_books_for_countries_pro(
     publink_code = db.get_meta("pcloud_publink_code")
     if not publink_code and image_fetcher is None:
         raise RuntimeError("Aucun lien public Albums_V2 disponible pour télécharger les images du livre.")
+
+    from .ai_curator import curate_country_photos_ai
+    from .book_builder import _download_book_images
 
     active_highlights = _load_pcloud_highlights(pc, work_dir, highlights)
     favorite_names = _load_pcloud_favorites(pc, work_dir)
@@ -972,9 +987,6 @@ def build_books_for_countries_pro(
         raise ValueError(
             f"Aucun pays correspondant à '{only_country}'. Pays disponibles : {avail_str}"
         )
-
-    from .ai_curator import curate_country_photos_ai
-    from .book_builder import _download_book_images
 
     results: list[dict[str, Any]] = []
     for cname, crows in sorted(by_country.items(), key=lambda x: -len(x[1])):
