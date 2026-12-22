@@ -15,6 +15,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Iterator
 
 import requests
