@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from .book_builder import build_books_for_countries
+from .book_pdf_pro import build_books_for_countries_pro as build_books_for_countries
 from .config import load_config
 from .pcloud import PCloudClient
 from .pipeline import PhotoSortPipeline

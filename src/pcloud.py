@@ -312,6 +312,41 @@ class PCloudClient:
                 time.sleep(2 ** attempt)
         raise PCloudError(-4, f"Upload impossible {folder_path}/{filename} : {last_exc}")
 
+    def upload_file(self, local_path: str, folder_id: int, filename: str) -> dict:
+        """Upload un fichier local vers un dossier pCloud identifié par folderid."""
+        content = Path(local_path).read_bytes()
+        url = f"{self.host}/uploadfile"
+        params = {
+            "access_token": self.token,
+            "folderid": folder_id,
+            "filename": filename,
+            "nopartial": 1,
+        }
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                resp = self.session.post(
+                    url,
+                    params=params,
+                    files={"file": (filename, content)},
+                    timeout=180,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                if int(data.get("result", 0)) == 0:
+                    metas = data.get("metadata") or []
+                    if metas and isinstance(metas, list):
+                        log.info("Upload pCloud confirmé : %s (%s octets)", metas[0].get("path"), metas[0].get("size"))
+                    return data
+                if int(data.get("result", 0)) in RETRYABLE_CODES:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise PCloudError(int(data.get("result", -1)), data.get("error", "upload échoué"))
+            except (requests.RequestException, ValueError) as exc:
+                last_exc = exc
+                time.sleep(2 ** attempt)
+        raise PCloudError(-4, f"Upload impossible vers folderid={folder_id}/{filename} : {last_exc}")
+
     def download_bytes(self, folder_path: str, filename: str) -> bytes | None:
         full_path = f"{folder_path.rstrip('/')}/{filename}"
         try:
