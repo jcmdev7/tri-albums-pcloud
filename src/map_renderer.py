@@ -26,6 +26,7 @@ log = logging.getLogger("map_renderer")
 TILE_SIZE = 256
 ESRI_SATELLITE_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 ESRI_OCEAN_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}"
+ESRI_LABELS_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
 
 
 def _latlon_to_world_px(lat: float, lon_unwrapped: float, zoom: int) -> tuple[float, float]:
@@ -137,6 +138,24 @@ def _fetch_tile(session: requests.Session, z: int, tx: int, ty: int) -> Image.Im
     return None
 
 
+def _fetch_label_tile(session: requests.Session, z: int, tx: int, ty: int) -> Image.Image | None:
+    """Télécharge la couche transparente des noms de lieux/îles (CartoDB dark_only_labels) pour lisibilité pro."""
+    n = 1 << z
+    if ty < 0 or ty >= n:
+        return None
+    tx_mod = tx % n
+    try:
+        resp = session.get(ESRI_LABELS_URL.format(z=z, x=tx_mod, y=ty), timeout=10)
+        if resp.status_code == 200 and resp.content:
+            im = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+            if im.size != (TILE_SIZE, TILE_SIZE):
+                im = im.resize((TILE_SIZE, TILE_SIZE), Image.Resampling.LANCZOS)
+            return im
+    except Exception:
+        return None
+    return None
+
+
 def _load_bold_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for path in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -182,23 +201,38 @@ def render_country_map_hd(
     output_png: Path,
     polarsteps_steps: list[dict[str, Any]] | None = None,
     polarsteps_trace: list[tuple[float, float]] | None = None,
+    country_code: str | None = None,
+    country_name: str | None = None,
     width: int = 1280,
     height: int = 920,
     offline_fallback: bool = False,
 ) -> list[dict[str, Any]]:
-    """Génère une carte HD Satellite Pur (zéro texte parasite) avec vraie trace Polarsteps + pastilles numérotées."""
-    stops = extract_numbered_stops(selected_rows, polarsteps_steps=polarsteps_steps)
+    """Génère une carte Satellite HD (Esri World Imagery + labels géographiques discrets) filtrée STRICTEMENT sur le pays."""
+    # 1. Filtrer STRICTEMENT les étapes Polarsteps sur le pays demandé !
+    filtered_steps: list[dict[str, Any]] | None = None
+    if polarsteps_steps:
+        cc_up = (country_code or "").strip().upper()
+        cn_low = (country_name or "").strip().casefold()
+        if cc_up or cn_low:
+            filtered_steps = [
+                st for st in polarsteps_steps
+                if (cc_up and (st.get("country_code") or "").strip().upper() == cc_up)
+                or (cn_low and (st.get("country_name") or "").strip().casefold() == cn_low)
+            ]
+        else:
+            filtered_steps = list(polarsteps_steps)
 
-    # Trace GPS réelle du pays (filtrée si fournie, sinon reliée entre les étapes)
-    trace_pts: list[tuple[float, float]] = []
-    if polarsteps_trace:
-        for la, lo in polarsteps_trace:
-            trace_pts.append((float(la), _unwrap_lon(float(lo))))
-    else:
-        for s in stops:
-            trace_pts.append((s["lat"], s["lon_u"]))
+    stops = extract_numbered_stops(selected_rows, polarsteps_steps=filtered_steps)
 
-    bbox_pts = [(s["lat"], s["lon_u"]) for s in stops] or trace_pts
+    # 2. Bounding box du pays (uniquement à partir des étapes/photos du pays !)
+    photo_pts: list[tuple[float, float]] = []
+    for r in selected_rows:
+        lat = r.get("gps_lat") if r.get("gps_lat") is not None else r.get("loc_lat")
+        lon = r.get("gps_lon") if r.get("gps_lon") is not None else r.get("loc_lon")
+        if lat is not None and lon is not None:
+            photo_pts.append((float(lat), _unwrap_lon(float(lon))))
+
+    bbox_pts = [(s["lat"], s["lon_u"]) for s in stops] or photo_pts
     if not bbox_pts:
         img = Image.new("RGB", (width, height), (14, 22, 34))
         img.save(output_png, format="PNG")
@@ -208,6 +242,17 @@ def render_country_map_hd(
     max_lat = max(p[0] for p in bbox_pts)
     min_lon = min(p[1] for p in bbox_pts)
     max_lon = max(p[1] for p in bbox_pts)
+
+    # 3. Filtrer la trace GPS Polarsteps STRICTEMENT dans la zone géographique du pays (+ marge 1.2°)
+    trace_pts: list[tuple[float, float]] = []
+    if polarsteps_trace:
+        pad = 1.2
+        for la, lo in polarsteps_trace:
+            fla, flo = float(la), _unwrap_lon(float(lo))
+            if (min_lat - pad) <= fla <= (max_lat + pad) and (min_lon - pad) <= flo <= (max_lon + pad):
+                trace_pts.append((fla, flo))
+    if len(trace_pts) < 2:
+        trace_pts = [(s["lat"], s["lon_u"]) for s in stops]
 
     chosen_zoom = 5
     for z in range(11, 2, -1):
@@ -245,9 +290,20 @@ def render_country_map_hd(
                         py = int(round(ty * TILE_SIZE - top_px))
                         canvas_img.paste(tile, (px, py))
 
-            # Contraste cinéma doux pour faire claquer le tracé doré
-            canvas_img = ImageEnhance.Contrast(canvas_img).enhance(1.10)
-            canvas_img = ImageEnhance.Brightness(canvas_img).enhance(0.88)
+            # Contraste cinéma doux + couche transparente des noms de lieux/îles
+            canvas_img = ImageEnhance.Contrast(canvas_img).enhance(1.12)
+            canvas_img = ImageEnhance.Brightness(canvas_img).enhance(0.90)
+            canvas_rgba = canvas_img.convert("RGBA")
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                lfuts = {pool.submit(_fetch_label_tile, session, chosen_zoom, tx, ty): (tx, ty) for tx, ty in coords_list}
+                for fut in as_completed(lfuts):
+                    tx, ty = lfuts[fut]
+                    ltile = fut.result()
+                    if ltile is not None:
+                        px = int(round(tx * TILE_SIZE - left_px))
+                        py = int(round(ty * TILE_SIZE - top_px))
+                        canvas_rgba.alpha_composite(ltile, (px, py))
+            canvas_img = canvas_rgba.convert("RGB")
 
     draw = ImageDraw.Draw(canvas_img, "RGBA")
 

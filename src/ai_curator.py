@@ -482,7 +482,7 @@ def _refine_with_gemini_art_director(
     ranked_normal = sorted(normal_chosen, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True)
     deduped_normal: list[dict[str, Any]] = []
     for rec in ranked_normal:
-        if _is_near_duplicate(rec, deduped_normal, img_vecs, max_cosine=0.79, max_phash_dist=10, burst_seconds=45.0):
+        if _is_near_duplicate(rec, deduped_normal, img_vecs, max_cosine=0.75, max_phash_dist=12, burst_seconds=50.0):
             continue
         deduped_normal.append(rec)
 
@@ -494,7 +494,7 @@ def _refine_with_gemini_art_director(
                 break
             if int(rec["fileid"]) in seen_ids:
                 continue
-            if _is_near_duplicate(rec, deduped_normal, img_vecs, max_cosine=0.78, max_phash_dist=10, burst_seconds=45.0):
+            if _is_near_duplicate(rec, deduped_normal, img_vecs, max_cosine=0.75, max_phash_dist=12, burst_seconds=50.0):
                 continue
             deduped_normal.append(dict(rec))
             seen_ids.add(int(rec["fileid"]))
@@ -713,7 +713,7 @@ def curate_country_photos_ai(
     pcloud_host: str = "https://eapi.pcloud.com",
     publink_code: str | None = None,
     max_candidates_for_clip: int = 1800,
-    max_cosine_in_chapter: float = 0.78,
+    max_cosine_in_chapter: float = 0.74,
     highlights: list[dict[str, Any]] | None = None,
     favorite_names: set[str] | None = None,
     step_dates: dict[str, str] | None = None,
@@ -936,8 +936,8 @@ def _select_diverse_by_chapter(
             passes = ((0.94, False, 5, 5.0), (0.98, False, 3, 2.0))
         else:
             passes = (
-                (max_cosine_in_chapter, True, 10, 45.0),
-                (min(0.83, max_cosine_in_chapter + 0.05), False, 10, 45.0),
+                (max_cosine_in_chapter, True, 12, 50.0),
+                (min(0.80, max_cosine_in_chapter + 0.05), False, 12, 50.0),
             )
         for sim_limit, enforce_day, ph_dist, burst_s in passes:
             for r in ranked:

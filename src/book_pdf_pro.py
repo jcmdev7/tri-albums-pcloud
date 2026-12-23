@@ -28,9 +28,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .ai_curator import _chrono_key, match_highlight, plan_chapter_layouts_gemini
+from .ai_curator import _chrono_key, _parse_ts, _phash_distance, match_highlight, plan_chapter_layouts_gemini
 from .db import StateDB
-from .geo import GeoEngine, get_geo_engine, normalize_text
+from .geo import GeoEngine, get_geo_engine, haversine_km, normalize_text
 from .map_renderer import render_country_map_hd
 from .pcloud import PCloudClient
 from .photo_audit import PhotoAudit, audit_photo_file, prepare_gallery_image_asset
@@ -877,9 +877,9 @@ def _render_planned_page(
 
     if layout == "cinema_wide" and len(page_rows) == 1:
         r0 = page_rows[0]
-        # Grande photo centrée avec larges marges noires galerie (jamais de rognage)
-        pad_x = 24.0 if _is_landscape(r0, img_dims) else 62.0
-        pad_y = 8.0
+        # Grand format galerie plein espace (zéro rognage, occupation maximale)
+        pad_x = 6.0 if _is_landscape(r0, img_dims) else 42.0
+        pad_y = 3.0
         slot = _render_slot(
             r0,
             MARGIN_X + pad_x,
@@ -894,10 +894,41 @@ def _render_planned_page(
         return _gallery_page_html(country_name, header_title, slot, page_num)
 
     if layout == "diptyque" and len(page_rows) == 2:
-        col_w = (CONTENT_W - GUTTER) / 2.0
-        s0 = _render_slot(page_rows[0], MARGIN_X, CONTENT_TOP, col_w, CONTENT_H, img_uris, img_dims, audits)
-        s1 = _render_slot(page_rows[1], MARGIN_X + col_w + GUTTER, CONTENT_TOP, col_w, CONTENT_H, img_uris, img_dims, audits)
-        return _gallery_page_html(country_name, header_title, s0 + s1, page_num)
+        p0_land = _is_landscape(page_rows[0], img_dims)
+        p1_land = _is_landscape(page_rows[1], img_dims)
+        if p0_land and p1_land:
+            # 2 paysages -> empilés grand format en quinconce éditorial (55% plus grand que côte à côte !)
+            slot_h = (CONTENT_H - GUTTER) / 2.0  # 89.25 mm
+            slot_w = 218.0
+            s0 = _render_slot(page_rows[0], MARGIN_X, CONTENT_TOP, slot_w, slot_h, img_uris, img_dims, audits)
+            s1 = _render_slot(
+                page_rows[1],
+                MARGIN_X + CONTENT_W - slot_w,
+                CONTENT_TOP + slot_h + GUTTER,
+                slot_w,
+                slot_h,
+                img_uris,
+                img_dims,
+                audits,
+            )
+            return _gallery_page_html(country_name, header_title, s0 + s1, page_num)
+        elif p0_land != p1_land:
+            # 1 portrait + 1 paysage -> asymétrique équilibré (chacun à sa taille maximale)
+            port_w = 118.0
+            land_w = CONTENT_W - port_w - GUTTER  # 149.0 mm
+            if not p0_land:
+                s0 = _render_slot(page_rows[0], MARGIN_X, CONTENT_TOP, port_w, CONTENT_H, img_uris, img_dims, audits)
+                s1 = _render_slot(page_rows[1], MARGIN_X + port_w + GUTTER, CONTENT_TOP, land_w, CONTENT_H, img_uris, img_dims, audits)
+            else:
+                s0 = _render_slot(page_rows[0], MARGIN_X, CONTENT_TOP, land_w, CONTENT_H, img_uris, img_dims, audits)
+                s1 = _render_slot(page_rows[1], MARGIN_X + land_w + GUTTER, CONTENT_TOP, port_w, CONTENT_H, img_uris, img_dims, audits)
+            return _gallery_page_html(country_name, header_title, s0 + s1, page_num)
+        else:
+            # 2 portraits -> côte à côte pleine hauteur (remplit toute la page !)
+            col_w = (CONTENT_W - GUTTER) / 2.0
+            s0 = _render_slot(page_rows[0], MARGIN_X, CONTENT_TOP, col_w, CONTENT_H, img_uris, img_dims, audits)
+            s1 = _render_slot(page_rows[1], MARGIN_X + col_w + GUTTER, CONTENT_TOP, col_w, CONTENT_H, img_uris, img_dims, audits)
+            return _gallery_page_html(country_name, header_title, s0 + s1, page_num)
 
     if layout == "mosaic_3_top" and len(page_rows) == 3:
         # 1 grande panoramique paysage en haut (56% hauteur) + 2 photos côte à côte en bas (44% hauteur)
@@ -1249,6 +1280,62 @@ def _build_html(
     return html_doc, page_num
 
 
+def _enrich_rows_with_country_steps(
+    rows: list[dict[str, Any]],
+    country_steps: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Rattache les photos aux vraies étapes Polarsteps du pays (remplace les sous-districts GeoNames obscurs)."""
+    if not country_steps:
+        return rows
+    valid_steps = [st for st in country_steps if st.get("lat") is not None and st.get("lon") is not None and st.get("name")]
+    if not valid_steps:
+        return rows
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        rc = dict(r)
+        cur_step = (rc.get("step_name") or "").strip()
+        needs_step = (not cur_step) or cur_step.lower().startswith(("kecamatan ", "kabupaten ", "subdistrict"))
+        lat = rc.get("gps_lat") if rc.get("gps_lat") is not None else rc.get("loc_lat")
+        lon = rc.get("gps_lon") if rc.get("gps_lon") is not None else rc.get("loc_lon")
+        if needs_step and lat is not None and lon is not None:
+            best_st = min(
+                valid_steps,
+                key=lambda st: haversine_km(float(lat), float(lon), float(st["lat"]), float(st["lon"])),
+            )
+            if haversine_km(float(lat), float(lon), float(best_st["lat"]), float(best_st["lon"])) <= 45.0:
+                rc["step_name"] = str(best_st["name"]).strip()
+        out.append(rc)
+    return out
+
+
+def _are_too_similar_for_same_page(r1: dict[str, Any], r2: dict[str, Any]) -> bool:
+    """Empêche deux photos trop similaires (pHash proche ou rafale < 90s) de se retrouver côte à côte sur la même page."""
+    pdist = _phash_distance(r1.get("phash"), r2.get("phash"))
+    if pdist is not None and pdist <= 14:
+        return True
+    if r1.get("taken_source") in ("exif", "filename") and r2.get("taken_source") in ("exif", "filename"):
+        t1, t2 = _parse_ts(r1.get("taken_at")), _parse_ts(r2.get("taken_at"))
+        if t1 is not None and t2 is not None and abs(t1 - t2) <= 90.0:
+            if pdist is None or pdist <= 20:
+                return True
+    return False
+
+
+def _decluster_chapter_order(rows: list[dict[str, Any]], is_highlight: bool = False) -> list[dict[str, Any]]:
+    """Sépare localement deux photos trop similaires qui se suivraient sur une même page (sans casser la chronologie)."""
+    if is_highlight or len(rows) <= 3:
+        return list(rows)
+    res = list(rows)
+    for i in range(len(res) - 1):
+        if _are_too_similar_for_same_page(res[i], res[i + 1]):
+            for j in range(i + 2, min(len(res), i + 6)):
+                if not _are_too_similar_for_same_page(res[i], res[j]):
+                    res[i + 1], res[j] = res[j], res[i + 1]
+                    break
+    return res
+
+
 def build_country_pdf_pro(
     country_name: str,
     country_code: str | None,
@@ -1275,13 +1362,31 @@ def build_country_pdf_pro(
         return 0
     step_descriptions = step_descriptions or {}
 
-    # Dates des étapes Polarsteps pour ancrer chronologiquement les photos sans EXIF
-    step_dates: dict[str, str] = {}
+    # Filtrer les étapes Polarsteps STRICTEMENT sur ce pays (corrige la carte + la chronologie + le contexte !)
+    cc_up = (country_code or "").strip().upper()
+    cn_low = (country_name or "").strip().casefold()
+    country_steps: list[dict[str, Any]] = []
     for st in (polarsteps_steps or []):
+        st_cc = (st.get("country_code") or "").strip().upper()
+        st_cn = (st.get("country_name") or "").strip().casefold()
+        if (cc_up and st_cc == cc_up) or (cn_low and st_cn == cn_low) or (not cc_up and not cn_low):
+            country_steps.append(st)
+
+    # Dates & descriptions des étapes Polarsteps du pays (vraie colonne SQLite: `start_at` !)
+    step_dates: dict[str, str] = {}
+    country_step_desc: dict[str, str] = dict(step_descriptions)
+    for st in country_steps:
         sname = (st.get("name") or "").strip().casefold()
-        sdate = (st.get("start_date") or "").strip()
+        sdate = (st.get("start_at") or st.get("start_date") or "").strip()
+        sdesc = (st.get("description") or "").strip()
         if sname and sdate and sname not in step_dates:
             step_dates[sname] = sdate
+        if sname and sdesc:
+            country_step_desc[sname] = sdesc
+    step_descriptions = country_step_desc
+
+    # Enrichir les photos avec les vrais noms d'étapes Polarsteps du pays
+    rows = _enrich_rows_with_country_steps(rows, country_steps)
 
     # 1. Audit qualité HD OpenCV en parallèle (netteté locale + visages + focus)
     audits: dict[int, PhotoAudit] = {}
@@ -1325,13 +1430,17 @@ def build_country_pdf_pro(
         keep_others = max(0, target_count - len(protected))
         rows = protected + others[:keep_others]
 
-    # 2. Regroupement chronologique strict en chapitres propres
-    chapters = _build_clean_chapters(rows, highlights=highlights, step_dates=step_dates, min_chapter_photos=5)
+    # 2. Regroupement chronologique strict en chapitres propres + anti-similarité intra-page
+    raw_chapters = _build_clean_chapters(rows, highlights=highlights, step_dates=step_dates, min_chapter_photos=5)
+    chapters = [
+        (lbl, _decluster_chapter_order(items, is_highlight=lbl.startswith("★ ")))
+        for lbl, items in raw_chapters
+    ]
     period_str = _format_period_fr(
         [r.get("taken_at") or "" for r in rows if r.get("taken_source") in ("exif", "filename")]
     )
 
-    # 3. Carte Satellite HD
+    # 3. Carte Satellite HD filtrée STRICTEMENT sur le pays
     map_data_uri = None
     stops: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="map_hd_pro_") as mtmp:
@@ -1339,8 +1448,10 @@ def build_country_pdf_pro(
         stops = render_country_map_hd(
             rows,
             map_png,
-            polarsteps_steps=polarsteps_steps,
+            polarsteps_steps=country_steps or polarsteps_steps,
             polarsteps_trace=polarsteps_trace,
+            country_code=country_code,
+            country_name=country_name,
             offline_fallback=offline_map,
         )
         if map_png.exists():
@@ -1417,7 +1528,7 @@ def build_books_for_countries_pro(
     for st in all_steps:
         desc = (st.get("description") or "").strip()
         name = (st.get("name") or "").strip().casefold()
-        sdate = (st.get("start_date") or "").strip()
+        sdate = (st.get("start_at") or st.get("start_date") or "").strip()
         if name and desc and len(desc) > len(step_descriptions.get(name, "")):
             step_descriptions[name] = desc
         if name and sdate and name not in step_dates:
