@@ -179,10 +179,14 @@ def _render_slot(
     img_uris: dict[int, str],
     img_dims: dict[int, tuple[int, int]],
     audits: dict[int, PhotoAudit],
-    allow_cover: bool = True,
+    allow_cover: bool = False,
     border: bool = True,
 ) -> str:
-    """Rend une photo pure (SANS aucun texte par-dessus) alignée au millimètre avec cadrage facial intelligent."""
+    """Rend une photo 100 % ENTIÈRE (zéro rognage, zéro texte par-dessus), centrée dans son cadre (x, y, w, h) en mm.
+
+    `allow_cover=True` n'est utilisé que pour les pleines pages full-bleed lorsque le ratio photo est quasi
+    identique au format A4 paysage (écart <= 1.12x, soit < 6 % de bord), pour ne jamais rien couper d'important.
+    """
     fid = int(row["fileid"])
     uri = img_uris.get(fid, "")
     if not uri:
@@ -193,14 +197,14 @@ def _render_slot(
     pos = _focus_position(row, img_dims, audits)
     cls = "slot" if border else "slot noborder"
 
-    if allow_cover and distortion <= 1.48:
+    if allow_cover and distortion <= 1.12:
         return (
             f'<div class="{cls}" style="left:{x:.2f}mm;top:{y:.2f}mm;width:{w:.2f}mm;height:{h:.2f}mm;">'
             f'<img src="{uri}" style="width:{w:.2f}mm;height:{h:.2f}mm;object-fit:cover;object-position:{pos};" alt="">'
             f"</div>"
         )
 
-    # Fit exact sans rognage excessif, centré sur le fond noir mat
+    # Fit exact 100 % ENTIER : toute la photo est visible, zéro coupe de tête ou de bord
     if img_r >= box_r:
         dw = w
         dh = dw / max(0.1, img_r)
@@ -211,32 +215,34 @@ def _render_slot(
     dy = y + (h - dh) / 2.0
     return (
         f'<div class="{cls}" style="left:{dx:.2f}mm;top:{dy:.2f}mm;width:{dw:.2f}mm;height:{dh:.2f}mm;">'
-        f'<img src="{uri}" style="width:{dw:.2f}mm;height:{dh:.2f}mm;object-fit:cover;object-position:{pos};" alt="">'
+        f'<img src="{uri}" style="width:{dw:.2f}mm;height:{dh:.2f}mm;display:block;" alt="">'
         f"</div>"
     )
 
 
 def _font_face_css() -> str:
-    """Déclare Playfair Display & Montserrat depuis assets/fonts/ si disponibles (100 % hors-ligne)."""
+    """Déclare Playfair Display & Montserrat avec graisses explicites (zéro warning WeasyPrint)."""
     rules: list[str] = []
     pf_reg = FONTS_DIR / "PlayfairDisplay-Regular.ttf"
     pf_ita = FONTS_DIR / "PlayfairDisplay-Italic.ttf"
     mt_reg = FONTS_DIR / "Montserrat-Regular.ttf"
     if pf_reg.exists():
-        rules.append(
-            f"@font-face {{ font-family: 'Playfair Display'; font-weight: 400 800; font-style: normal; "
-            f"src: url('file://{pf_reg.as_posix()}'); }}"
-        )
+        for w in (400, 600, 700):
+            rules.append(
+                f"@font-face {{ font-family: 'Playfair Display'; font-weight: {w}; font-style: normal; "
+                f"src: url('file://{pf_reg.as_posix()}'); }}"
+            )
     if pf_ita.exists():
         rules.append(
-            f"@font-face {{ font-family: 'Playfair Display'; font-weight: 400 700; font-style: italic; "
+            f"@font-face {{ font-family: 'Playfair Display'; font-weight: 400; font-style: italic; "
             f"src: url('file://{pf_ita.as_posix()}'); }}"
         )
     if mt_reg.exists():
-        rules.append(
-            f"@font-face {{ font-family: 'Montserrat'; font-weight: 300 700; font-style: normal; "
-            f"src: url('file://{mt_reg.as_posix()}'); }}"
-        )
+        for w in (400, 500, 600, 700):
+            rules.append(
+                f"@font-face {{ font-family: 'Montserrat'; font-weight: {w}; font-style: normal; "
+                f"src: url('file://{mt_reg.as_posix()}'); }}"
+            )
     return "\n".join(rules)
 
 
@@ -889,11 +895,8 @@ def _render_planned_page(
 
     if layout == "diptyque" and len(page_rows) == 2:
         col_w = (CONTENT_W - GUTTER) / 2.0
-        both_land = _is_landscape(page_rows[0], img_dims) and _is_landscape(page_rows[1], img_dims)
-        box_h = 102.0 if both_land else CONTENT_H
-        box_y = CONTENT_TOP + (CONTENT_H - box_h) / 2.0
-        s0 = _render_slot(page_rows[0], MARGIN_X, box_y, col_w, box_h, img_uris, img_dims, audits)
-        s1 = _render_slot(page_rows[1], MARGIN_X + col_w + GUTTER, box_y, col_w, box_h, img_uris, img_dims, audits)
+        s0 = _render_slot(page_rows[0], MARGIN_X, CONTENT_TOP, col_w, CONTENT_H, img_uris, img_dims, audits)
+        s1 = _render_slot(page_rows[1], MARGIN_X + col_w + GUTTER, CONTENT_TOP, col_w, CONTENT_H, img_uris, img_dims, audits)
         return _gallery_page_html(country_name, header_title, s0 + s1, page_num)
 
     if layout == "mosaic_3_top" and len(page_rows) == 3:
@@ -1081,7 +1084,10 @@ def _build_html(
                 </div>
                 """)
             else:
-                hero_img = f'<img src="{hero_uri}" style="object-position:{hero_pos};" alt="">' if hero_uri else ""
+                # Split éditorial 36/64 : panneau noir mat à gauche + photo Hero 100 % ENTIÈRE centrée à droite !
+                hero_slot = _render_slot(
+                    hero, 110.0, 12.0, 175.0, 186.0, img_uris, img_dims, audits, allow_cover=False, border=True
+                )
                 tag_meta = f"Chapitre {ch_idx:02d} · {date_lbl}" if date_lbl else f"Chapitre {ch_idx:02d} · {country_name}"
                 body_pages.append(f"""
                 <div class="page chapter-split">
@@ -1093,7 +1099,7 @@ def _build_html(
                         <div class="gold-rule"></div>
                         {f'<div class="intro">{_esc(intro_text)}</div>' if intro_text else ''}
                     </div>
-                    <div class="right-photo">{hero_img}</div>
+                    {hero_slot}
                 </div>
                 """)
             page_num += 1
@@ -1286,13 +1292,16 @@ def build_country_pdf_pro(
             if au is not None:
                 audits[fid] = au
 
-    # Écarter impitoyablement les photos floues détectées par OpenCV (sauf ★ Favoris explicites)
+    # Écarter impitoyablement les photos floues détectées par OpenCV OU par la netteté SQLite (hors Favoris & Moments Clés)
     sharp_rows: list[dict[str, Any]] = []
     blur_rejected = 0
     for r in rows:
         fid = int(r["fileid"])
         au = audits.get(fid)
-        if au is not None and au.is_blurry and not r.get("is_favorite"):
+        is_prot = bool(r.get("is_favorite")) or (match_highlight(r, highlights) is not None)
+        sql_sh = r.get("sharpness")
+        sql_blur = (sql_sh is not None and 0.0 < float(sql_sh) < 70.0)
+        if not is_prot and ((au is not None and au.is_blurry) or sql_blur):
             blur_rejected += 1
             continue
         sharp_rows.append(r)

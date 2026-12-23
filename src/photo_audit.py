@@ -211,16 +211,14 @@ def audit_photo_file(path: Path) -> PhotoAudit | None:
         focus_x = 50.0
         focus_y = 26.0 if orig_h > orig_w else 44.0
 
-    # Seuils anti-flou calibrés sur image 1024px normalisée
-    # - Un vrai flou / flou de bougé a focus_lap < 55 ET focus_ten < 900
-    # - Un visage flou a face_sharpness < 38 (alors qu'un visage net a généralement 70..400+)
-    blur_global = (focus_lap < 55.0 and focus_ten < 1200.0) or (focus_lap < 35.0)
-    blur_face = (face_sharpness is not None and face_sharpness < 36.0 and focus_ten < 2500.0)
-    low_contrast = contrast_std < 18.0 or mean_luma < 24.0 or mean_luma > 236.0
+    # Seuils anti-flou exigeants calibrés sur image 1024px normalisée (y compris vignettes pCloud)
+    blur_global = (focus_lap < 95.0 and focus_ten < 2200.0) or (focus_lap < 55.0)
+    blur_face = (face_sharpness is not None and face_sharpness < 60.0 and focus_ten < 3500.0)
+    low_contrast = contrast_std < 20.0 or mean_luma < 24.0 or mean_luma > 236.0
     is_blurry = blur_global or blur_face or low_contrast
 
     # Score de qualité HD (0..100)
-    sh_score = min(100.0, (focus_lap / 260.0) * 65.0 + (min(focus_ten, 8000.0) / 8000.0) * 35.0)
+    sh_score = min(100.0, (focus_lap / 320.0) * 65.0 + (min(focus_ten, 9000.0) / 9000.0) * 35.0)
     exp_score = 100.0 - min(60.0, abs(mean_luma - 122.0) * 0.65)
     ctr_score = min(100.0, (contrast_std / 58.0) * 100.0)
     face_bonus = 0.0
@@ -233,10 +231,10 @@ def audit_photo_file(path: Path) -> PhotoAudit | None:
     # Critère strict d'éligibilité Hero / Pleine page (zéro photo molle mise en avant !)
     hero_eligible = (
         not is_blurry
-        and hd_quality >= 56.0
-        and focus_lap >= 80.0
+        and hd_quality >= 64.0
+        and focus_lap >= 140.0
         and max(orig_w, orig_h) >= 900
-        and (face_sharpness is None or face_sharpness >= 50.0)
+        and (face_sharpness is None or face_sharpness >= 75.0)
     )
 
     return PhotoAudit(

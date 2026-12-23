@@ -37,14 +37,15 @@ log = logging.getLogger("ai_curator")
 CLIP_VISION_MODEL = "Qdrant/clip-ViT-B-32-vision"
 CLIP_TEXT_MODEL = "Qdrant/clip-ViT-B-32-text"
 
-# Modèles Gemini par ordre de performance artistique & multimodale (Pro en priorité, fallback auto)
+# Modèles Gemini par ordre de disponibilité & performance (surchargeable via GEMINI_MODEL)
 GEMINI_MODELS_PRIORITY = [
-    "gemini-3.1-pro-preview",
     "gemini-2.5-pro",
     "gemini-3.8-flash",
     "gemini-2.5-flash",
+    "gemini-3.1-pro-preview",
 ]
 _ACTIVE_GEMINI_MODEL: str | None = None
+_LAST_GEMINI_CALL_TS: float = 0.0
 
 POSITIVE_PROMPTS = [
     "a breathtaking award-winning travel landscape photograph with dramatic golden light",
@@ -266,7 +267,7 @@ def _candidate_gemini_models() -> list[str]:
 
 
 def _call_gemini_json(session: requests.Session, api_key: str, prompt: str, jpeg_bytes: bytes) -> dict[str, Any] | None:
-    global _ACTIVE_GEMINI_MODEL
+    global _ACTIVE_GEMINI_MODEL, _LAST_GEMINI_CALL_TS
     b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
     payload = {
         "contents": [{
@@ -281,6 +282,11 @@ def _call_gemini_json(session: requests.Session, api_key: str, prompt: str, jpeg
     for model_name in _candidate_gemini_models():
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         for attempt in range(4):
+            # Cadencement doux (2.2s entre appels) pour éviter les rafales 429 du tier gratuit
+            elapsed = time.time() - _LAST_GEMINI_CALL_TS
+            if _LAST_GEMINI_CALL_TS > 0 and elapsed < 2.2:
+                time.sleep(2.2 - elapsed)
+            _LAST_GEMINI_CALL_TS = time.time()
             try:
                 resp = session.post(url, json=payload, timeout=65)
             except requests.RequestException as exc:
@@ -289,21 +295,35 @@ def _call_gemini_json(session: requests.Session, api_key: str, prompt: str, jpeg
                     time.sleep(3 * (attempt + 1))
                     continue
                 break
-            if resp.status_code in (400, 404):
-                # Modèle indisponible pour cette clé -> essayer le modèle suivant
+            if resp.status_code in (400, 403, 404):
                 last_exc = requests.HTTPError(f"{resp.status_code} on {model_name}", response=resp)
                 break
-            if resp.status_code in (429, 500, 502, 503, 504):
+            if resp.status_code == 429:
+                # Si ce n'est pas encore le modèle verrouillé et qu'il renvoie 429 dès le 2e essai -> passer au modèle suivant
+                if _ACTIVE_GEMINI_MODEL != model_name and attempt >= 1:
+                    last_exc = requests.HTTPError(f"429 quota on {model_name}", response=resp)
+                    break
+                wait = min(20, 4 * (attempt + 1))
+                log.info("Gemini (%s) HTTP 429, nouvel essai %d/4 dans %ds...", model_name, attempt + 1, wait)
+                time.sleep(wait)
+                last_exc = requests.HTTPError(f"429 on {model_name}", response=resp)
+                continue
+            if resp.status_code in (500, 502, 503, 504):
                 wait = min(20, 3 * (attempt + 1))
                 log.info("Gemini (%s) HTTP %s, nouvel essai %d/4 dans %ds...", model_name, resp.status_code, attempt + 1, wait)
                 time.sleep(wait)
                 last_exc = requests.HTTPError(f"{resp.status_code} on {model_name}", response=resp)
                 continue
             resp.raise_for_status()
+            data = resp.json()
+            cands = data.get("candidates") or []
+            if not cands:
+                last_exc = ValueError(f"Réponse vide Gemini ({model_name})")
+                continue
             if _ACTIVE_GEMINI_MODEL != model_name:
                 _ACTIVE_GEMINI_MODEL = model_name
                 log.info("Modèle Gemini actif sélectionné : %s", model_name)
-            txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            txt = cands[0]["content"]["parts"][0]["text"]
             m = re.search(r"\{.*\}", txt, re.DOTALL)
             return json.loads(m.group(0) if m else txt)
     if last_exc is not None:
@@ -718,13 +738,13 @@ def curate_country_photos_ai(
         if cand_names & fav_names_low:
             favorite_ids.add(int(r["fileid"]))
 
-    # Pré-filtre anti-flou SQLite : écarter d'office les photos très molles (hors favoris / moments clés)
+    # Pré-filtre anti-flou SQLite : écarter d'office les photos molles (hors favoris / moments clés)
     sharp_eligible = []
     for r in eligible:
         fid = int(r["fileid"])
         is_prot = (fid in favorite_ids) or (match_highlight(r, highlights) is not None)
         sh = r.get("sharpness")
-        if not is_prot and sh is not None and 0.0 < float(sh) < 48.0:
+        if not is_prot and sh is not None and 0.0 < float(sh) < 75.0:
             continue
         sharp_eligible.append(r)
     if len(sharp_eligible) >= max(target_count, 30):
@@ -910,8 +930,16 @@ def _select_diverse_by_chapter(
                 if fid in img_vecs:
                     chosen_vecs.append(img_vecs[fid])
 
-        # 2. Compléter le quota avec diversité sémantique MMR + anti-doublons pHash & rafale 45s
-        for sim_limit, enforce_day in ((max_cosine_in_chapter, True), (min(0.83, max_cosine_in_chapter + 0.05), False)):
+        # 2. Compléter le quota avec diversité sémantique MMR + anti-doublons
+        # Pour les Moments Clés ★ (ex: Anniversaire de Célian), tolérance dédiée pour ne PAS éliminer toute la fête !
+        if is_hl_ch:
+            passes = ((0.94, False, 5, 5.0), (0.98, False, 3, 2.0))
+        else:
+            passes = (
+                (max_cosine_in_chapter, True, 10, 45.0),
+                (min(0.83, max_cosine_in_chapter + 0.05), False, 10, 45.0),
+            )
+        for sim_limit, enforce_day, ph_dist, burst_s in passes:
             for r in ranked:
                 if len(chosen) >= quota:
                     break
@@ -921,7 +949,7 @@ def _select_diverse_by_chapter(
                 day = (r.get("taken_at") or "")[:10]
                 if enforce_day and day and day_counts[day] >= soft_day_cap:
                     continue
-                if _is_near_duplicate(r, chosen, img_vecs, max_cosine=sim_limit, max_phash_dist=10, burst_seconds=45.0):
+                if _is_near_duplicate(r, chosen, img_vecs, max_cosine=sim_limit, max_phash_dist=ph_dist, burst_seconds=burst_s):
                     continue
                 v = img_vecs.get(fid)
                 r_copy = dict(r)

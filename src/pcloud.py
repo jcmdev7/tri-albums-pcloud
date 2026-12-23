@@ -287,6 +287,7 @@ class PCloudClient:
             "folderid": folder_id,
             "filename": filename,
             "nopartial": 1,
+            "renameifexists": 0,
         }
         last_exc: Exception | None = None
         for attempt in range(4):
@@ -302,7 +303,13 @@ class PCloudClient:
                 if int(data.get("result", 0)) == 0:
                     metas = data.get("metadata") or []
                     if metas and isinstance(metas, list):
-                        log.info("Upload pCloud confirmé : %s (%s octets)", metas[0].get("path"), metas[0].get("size"))
+                        m0 = metas[0]
+                        log.info(
+                            "Upload pCloud confirmé : %s (fileid=%s, %s octets)",
+                            m0.get("name") or filename,
+                            m0.get("fileid"),
+                            m0.get("size"),
+                        )
                     return data
                 if int(data.get("result", 0)) in RETRYABLE_CODES:
                     time.sleep(2 ** attempt)
@@ -322,6 +329,7 @@ class PCloudClient:
             "folderid": folder_id,
             "filename": filename,
             "nopartial": 1,
+            "renameifexists": 0,
         }
         last_exc: Exception | None = None
         for attempt in range(4):
@@ -337,7 +345,13 @@ class PCloudClient:
                 if int(data.get("result", 0)) == 0:
                     metas = data.get("metadata") or []
                     if metas and isinstance(metas, list):
-                        log.info("Upload pCloud confirmé : %s (%s octets)", metas[0].get("path"), metas[0].get("size"))
+                        m0 = metas[0]
+                        log.info(
+                            "Upload pCloud confirmé : %s (fileid=%s, %s octets)",
+                            m0.get("name") or filename,
+                            m0.get("fileid"),
+                            m0.get("size"),
+                        )
                     return data
                 if int(data.get("result", 0)) in RETRYABLE_CODES:
                     time.sleep(2 ** attempt)
