@@ -287,7 +287,6 @@ class PCloudClient:
             "folderid": folder_id,
             "filename": filename,
             "nopartial": 1,
-            "renameifexists": 0,
         }
         last_exc: Exception | None = None
         for attempt in range(4):
@@ -312,6 +311,7 @@ class PCloudClient:
                         )
                     return data
                 if int(data.get("result", 0)) in RETRYABLE_CODES:
+                    last_exc = PCloudError(int(data.get("result", -1)), data.get("error", "retryable"))
                     time.sleep(2 ** attempt)
                     continue
                 raise PCloudError(int(data.get("result", -1)), data.get("error", "upload échoué"))
@@ -329,7 +329,6 @@ class PCloudClient:
             "folderid": folder_id,
             "filename": filename,
             "nopartial": 1,
-            "renameifexists": 0,
         }
         last_exc: Exception | None = None
         for attempt in range(4):
@@ -354,6 +353,7 @@ class PCloudClient:
                         )
                     return data
                 if int(data.get("result", 0)) in RETRYABLE_CODES:
+                    last_exc = PCloudError(int(data.get("result", -1)), data.get("error", "retryable"))
                     time.sleep(2 ** attempt)
                     continue
                 raise PCloudError(int(data.get("result", -1)), data.get("error", "upload échoué"))

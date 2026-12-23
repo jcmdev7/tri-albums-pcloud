@@ -308,10 +308,13 @@ def index_faces_in_db(
             faces_found_now += len(faces)
 
         db.commit()
-        if scanned_now > 0 and (scanned_now % 400 < batch_size):
+        if scanned_now > 0 and (scanned_now % 1500 < batch_size):
             log.info("Progression visages IA : %d/%d photos analysées (%d visages détectés)", scanned_now, len(candidates), faces_found_now)
             if on_checkpoint:
-                on_checkpoint()
+                try:
+                    on_checkpoint()
+                except Exception as exc:
+                    log.warning("Checkpoint pCloud temporairement ignoré (%s), poursuite du scan", exc)
 
     # Re-clusteriser sur l'ensemble des visages scannés en base
     all_scans = db.get_all_face_scans()

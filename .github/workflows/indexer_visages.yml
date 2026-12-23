@@ -4,6 +4,8 @@ name: indexer-visages-ia
 # et met à jour le coffre chiffré (docs/vault.enc.json) pour la recherche par personne sur le Dashboard.
 # Incrémental : ne re-scanne jamais une photo déjà analysée.
 on:
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       country:
