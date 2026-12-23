@@ -312,6 +312,7 @@
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button class="btn-ghost" id="btn-clear-people" style="display:none;padding:4px 9px;font-size:12px;">✕ Tout afficher</button>
+            <button class="btn-gold" id="btn-teach-ai" style="padding:4px 10px;font-size:12px;" title="Exporter vos noms et corrections pour que l'IA retrouve les visages manqués">🔄 Apprendre mes noms à l’IA</button>
             <button class="btn-ghost" id="btn-add-person" style="padding:4px 9px;font-size:12px;">+ Ajouter une personne</button>
             <button class="btn-ghost" id="btn-manage-people" style="padding:4px 9px;font-size:12px;">⚙️ Gérer / Fusionner</button>
           </div>
@@ -1356,13 +1357,26 @@ document.getElementById("btn-modal-new-person").addEventListener("click", () => 
 document.getElementById("btn-manage-people").addEventListener("click", openPeopleModal);
 document.getElementById("people-modal-close").addEventListener("click", () => document.getElementById("people-modal").classList.remove("open"));
 document.getElementById("btn-clear-people").addEventListener("click", () => { selectedPeople.clear(); renderPeopleBar(); applyGalleryFilters(); });
-document.getElementById("btn-export-people").addEventListener("click", () => {
+function exportPeopleFeedbackJson(showGuide = false) {
   const blob = new Blob([JSON.stringify(faceOverrides, null, 2)], { type: "application/json;charset=utf-8;" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "visages-personnes.json";
   a.click();
-});
+  if (showGuide) {
+    alert(
+      "Fichier « visages-personnes.json » téléchargé !\n\n" +
+      "Pour que l’IA apprenne vos noms et retrouve les visages qu’elle a loupés :\n" +
+      "1. Déposez « visages-personnes.json » dans le dossier pCloud :\n" +
+      "   /_Tri_Polarsteps_Bot/_bot/\n" +
+      "2. Sur GitHub → Actions → « indexer-visages-ia » → Run workflow\n" +
+      "   (cochez « recluster_only » pour un rattrapage ultra-rapide en ~30 secondes !)"
+    );
+  }
+}
+
+document.getElementById("btn-teach-ai").addEventListener("click", () => exportPeopleFeedbackJson(true));
+document.getElementById("btn-export-people").addEventListener("click", () => exportPeopleFeedbackJson(false));
 document.getElementById("inp-import-people").addEventListener("change", async e => {
   const file = e.target.files && e.target.files[0];
   if (!file) return;

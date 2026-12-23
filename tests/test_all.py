@@ -757,6 +757,35 @@ class TestBookBuilderPro(unittest.TestCase):
                 vault = build_vault_payload(db, "https://eapi.pcloud.com", "PUB_FACES")
                 self.assertEqual(len(vault["faces"]["people"]), 2)
                 self.assertEqual(len(vault["faces"]["photo_people"]["9003"]), 2)
+
+                # Test apprentissage guidé : ajout d'une photo 6 de profil de Personne A (cosinus ~0.43, loupée au 1er passage)
+                vec_a_profil = np.zeros(512, dtype=np.float32)
+                vec_a_profil[0] = 0.43
+                vec_a_profil[99] = 0.90  # profil différent -> trop loin de 0.46 seul, mais rattrapé par l'apprentissage (0.40) !
+                db.upsert_face_scan(9006, [{"emb": _encode_embedding(vec_a_profil), "score": 0.88, "area": 6000.0, "avatar": ""}])
+                db.commit()
+
+                feedback = {
+                    "renames": {"p1": "Célian"},
+                    "merges": {},
+                    "deleted": [],
+                    "customPeople": [],
+                    "photoAdds": {},
+                    "photoRemoves": {"9002": ["p1"]},  # l'utilisateur retire une mauvaise photo
+                }
+                stats2 = index_faces_in_db(
+                    db=db,
+                    pcloud_host="https://eapi.pcloud.com",
+                    publink_code="PUB_FACES",
+                    recluster_only=True,
+                    feedback=feedback,
+                )
+                self.assertEqual(stats2["scanned_now"], 0)  # mode recluster_only ne re-scanne rien
+                vault2 = build_vault_payload(db, "https://eapi.pcloud.com", "PUB_FACES")
+                celian = next(p for p in vault2["faces"]["people"] if p["name"] == "Célian")
+                # Photo 9006 (profil) a été RETROUVÉE par l'IA, et photo 9002 (retirée) est restée exclue !
+                self.assertIn(celian["id"], vault2["faces"]["photo_people"].get("9006", []))
+                self.assertNotIn(celian["id"], vault2["faces"]["photo_people"].get("9002", []))
             finally:
                 db.close()
 

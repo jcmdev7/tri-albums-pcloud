@@ -30,6 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--country", default="", help="Filtrer sur un seul pays (build-books / index-faces)")
     parser.add_argument("--photos-per-country", type=int, default=220, help="Nombre max de photos par pays (build-books)")
     parser.add_argument("--max-photos", type=int, default=0, help="Nombre max de photos à scanner par run (index-faces, 0 = toutes)")
+    parser.add_argument("--recluster-only", action="store_true", help="Ré-identifie instantanément les visages déjà scannés avec vos noms pCloud (sans re-télécharger)")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -72,18 +73,21 @@ def main(argv: list[str] | None = None) -> int:
                     f"| PDF {item['pdf_pages']} pages ({item['pdf_size_mb']} Mo)"
                 )
         elif args.command == "index-faces":
-            from .face_indexer import index_faces_in_db
+            from .face_indexer import index_faces_in_db, load_pcloud_face_feedback
 
             db = bot.load_or_init_state()
             publink_code = db.get_meta("pcloud_publink_code")
             if not publink_code:
                 raise RuntimeError("Aucun lien public Albums_V2 disponible pour l'indexation des visages.")
+            feedback = load_pcloud_face_feedback(pc, cfg["work_dir"])
             stats = index_faces_in_db(
                 db=db,
                 pcloud_host=host,
                 publink_code=publink_code,
                 only_country=args.country.strip() or None,
                 max_photos=max(0, int(args.max_photos)),
+                recluster_only=bool(args.recluster_only),
+                feedback=feedback,
                 on_checkpoint=lambda: bot.flush(force=True),
             )
             bot.flush(force=True)

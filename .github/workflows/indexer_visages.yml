@@ -16,6 +16,11 @@ on:
         description: "Nombre max de photos à analyser sur ce run (0 = toutes, ex: 3000 pour un 1er test rapide)"
         required: false
         default: "0"
+      recluster_only:
+        description: "Mode rapide (~30s) : ré-identifier tous les visages déjà scannés à partir de vos noms (visages-personnes.json sur pCloud)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -55,9 +60,15 @@ jobs:
           git config user.name "robot-albums"
           git config user.email "robot-albums@users.noreply.github.com"
 
+          RECLUSTER_FLAG=""
+          if [ "${{ github.event.inputs.recluster_only }}" = "true" ]; then
+            RECLUSTER_FLAG="--recluster-only"
+          fi
+
           python -m src.cli index-faces \
             --country "${{ github.event.inputs.country }}" \
-            --max-photos "${{ github.event.inputs.max_photos }}"
+            --max-photos "${{ github.event.inputs.max_photos }}" \
+            $RECLUSTER_FLAG
 
           git add -f docs/vault.enc.json dashboard/vault.enc.json docs/status.json dashboard/data.json 2>/dev/null || true
           if ! git diff --staged --quiet; then
