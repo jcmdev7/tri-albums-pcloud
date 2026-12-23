@@ -28,7 +28,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--docs-dir", default=os.environ.get("DOCS_DIR", "docs"))
     parser.add_argument("--dashboard-dir", default=os.environ.get("DASHBOARD_DIR", "dashboard"))
     parser.add_argument("--country", default="", help="Filtrer sur un seul pays (build-books)")
-    parser.add_argument("--photos-per-country", type=int, default=180, help="Nombre max de photos par pays (build-books)")
+    parser.add_argument("--photos-per-country", type=int, default=220, help="Nombre max de photos par pays (build-books)")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 

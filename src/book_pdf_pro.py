@@ -1,19 +1,18 @@
-"""Générateur de Livres Photo Pro — Édition Dark Luxury Magazine (WeasyPrint).
+"""Générateur de Livres Photo Pro — Édition Collector Dark Luxury (WeasyPrint + OpenCV + Gemini Pro).
 
-Direction artistique « Collector / National Geographic / Taschen Dark » :
-- Format A4 paysage exact (297 mm × 210 mm), fond noir mat profond (#0B0D12) sur tout le livre
-- Couverture Collector plein bord avec typographie serif en grandes capitales espacées & filet or
-- Page Carte Satellite HD + Sommaire numéroté des étapes
-- Ouvertures de chapitres en Split Éditorial 40/60 (panneau noir mat + chiffre en filigrane + intro Gemini + photo plein bord)
-  ou Pleine Page Cinéma pour les Moments Clés (★)
-- Pages galerie à alignement parfait au millimètre :
-  * Pleine page plein bord (full-bleed) pour les photos coup de cœur
-  * Split magazine asymétrique (grande photo bord à bord + colonne éditoriale)
-  * Diptyque galerie parfaitement aligné (haut/bas alignés, zéro décalage)
-  * Triptyque magazine (alternance gauche/droite, alignement strict des bords)
-  * Grille 2×2 alignée avec gouttières noires fines (4.5 mm)
-- Cadrage intelligent : chaque photo est placée dans un cadre compatible avec son orientation (portrait vs paysage),
-  avec focalisation haute (50% 25%) pour ne jamais couper un visage, et auto-rotation EXIF garantie.
+Qualité éditeur de beaux livres (Taschen / Leica / National Geographic Collector) :
+- Format A4 paysage exact (297 mm × 210 mm), fond noir mat profond (#090B10) sur tout le livre
+- Typographie haute couture embarquée : Playfair Display (titres & récits) + Montserrat (sur-titres & folios)
+- Audit qualité HD OpenCV sur chaque image téléchargée :
+  * Détection de netteté locale (Tenengrad + Laplacien par blocs 4x4) et netteté DANS les visages
+  * Élimination impitoyable des photos floues / visages flous avant la mise en page
+  * Interdiction absolue de mettre une photo non ultra-nette en Couverture, Hero ou Pleine Page
+  * Cadrage facial intelligent au pixel près (`object-position: focus_x% focus_y%`)
+  * Micro-développement « Tirage Galerie » (contraste subtil + micro-piqué calibré)
+- Zéro descriptif / zéro texte sur ou sous les photos : galerie 100 % pure, tout l'éditorial vit sur le
+  Sommaire, la Carte Satellite HD et les Ouvertures de chapitres (Split 40/60 & Cinéma ★)
+- 7 gabarits magazine variés orchestrés chronologiquement par Gemini Pro :
+  * full_bleed, cinema_wide, diptyque, triptyque_left, triptyque_right, mosaic_3_top, quad
 """
 
 from __future__ import annotations
@@ -25,16 +24,16 @@ import logging
 import re
 import tempfile
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps
-
-from .ai_curator import match_highlight, plan_chapter_layouts_gemini
+from .ai_curator import _chrono_key, match_highlight, plan_chapter_layouts_gemini
 from .db import StateDB
 from .geo import GeoEngine, get_geo_engine, normalize_text
 from .map_renderer import render_country_map_hd
 from .pcloud import PCloudClient
+from .photo_audit import PhotoAudit, audit_photo_file, prepare_gallery_image_asset
 
 log = logging.getLogger("book_pdf_pro")
 
@@ -43,21 +42,21 @@ PAGE_W_MM = 297.0
 PAGE_H_MM = 210.0
 
 # Grille éditoriale des pages galerie (en mm)
-MARGIN_X = 14.0
-HEADER_Y = 7.5
-CONTENT_TOP = 16.0
-CONTENT_BOTTOM = 196.0
-CONTENT_W = PAGE_W_MM - 2 * MARGIN_X          # 269.0 mm
-CONTENT_H = CONTENT_BOTTOM - CONTENT_TOP      # 180.0 mm
-GUTTER = 4.5                                  # Gouttière noire fine style magazine
+MARGIN_X = 13.0
+HEADER_Y = 7.0
+CONTENT_TOP = 15.0
+CONTENT_BOTTOM = 197.5
+CONTENT_W = PAGE_W_MM - 2 * MARGIN_X          # 271.0 mm
+CONTENT_H = CONTENT_BOTTOM - CONTENT_TOP      # 182.5 mm
+GUTTER = 4.0                                  # Gouttière noire fine style magazine
 
-# Palette Dark Luxury
-COL_BG = "#0B0D12"          # Noir mat profond
-COL_SURFACE = "#12161F"     # Panneaux sombres
-COL_BORDER = "#222938"      # Filet discret
-COL_TEXT = "#F4F5F7"        # Blanc chaud
-COL_MUTED = "#8B95A5"       # Gris argenté
-COL_GOLD = "#D4A548"        # Or champagne éditorial
+# Palette Dark Luxury Collector
+COL_BG = "#090B10"
+COL_SURFACE = "#11151E"
+COL_BORDER = "#202736"
+COL_TEXT = "#F4F5F7"
+COL_MUTED = "#8792A4"
+COL_GOLD = "#D4A548"
 
 MONTHS_FR = {
     "01": "Janvier", "02": "Février", "03": "Mars", "04": "Avril",
@@ -66,6 +65,7 @@ MONTHS_FR = {
 }
 
 BOOKS_ROOT = "/_Tri_Polarsteps_Bot/Livres_Photo_Pro"
+FONTS_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 
 
 def _esc(text: str | None) -> str:
@@ -104,36 +104,27 @@ def _chapter_label(row: dict[str, Any], highlights: list[dict[str, Any]] | None 
     return f"{ym} · {place}" if ym else str(place)
 
 
+def _display_chapter_parts(ch_title: str) -> tuple[str, str]:
+    """Sépare un titre interne ('2023-06 · Ubud' ou '★ 7 Juillet 2023 — Anniversaire de Célian') en (date_label, titre_propre)."""
+    if ch_title.startswith("★ "):
+        body = ch_title[2:].strip()
+        if " — " in body:
+            d_part, t_part = body.split(" — ", 1)
+            return d_part.strip(), t_part.strip()
+        return "", body
+    if " · " in ch_title:
+        ym, place = ch_title.split(" · ", 1)
+        if len(ym) == 7 and ym[4] == "-" and ym[5:7] in MONTHS_FR:
+            return f"{MONTHS_FR[ym[5:7]]} {ym[:4]}", place.strip()
+        return ym.strip(), place.strip()
+    return "", ch_title.strip()
+
+
 def _ascii_slug(name: str, fallback: str = "Pays") -> str:
-    """Nom 100 % ASCII propre sans accents (évite tout bug Unicode pCloud)."""
     nfc = unicodedata.normalize("NFC", (name or "").strip())
     stripped = "".join(ch for ch in unicodedata.normalize("NFD", nfc) if not unicodedata.combining(ch))
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", stripped).strip("_")
     return cleaned[:60] or fallback
-
-
-def _caption_for(row: dict[str, Any]) -> str:
-    d = _format_date_fr(row.get("taken_at")) if row.get("taken_source") in ("exif", "filename") else ""
-    place = row.get("city_name") or row.get("step_name") or ""
-    return " · ".join(p for p in (place, d) if p)
-
-
-def _prepare_image_asset(path: Path, max_side: int = 1900, quality: int = 88) -> tuple[str, int, int] | None:
-    """Charge l'image, applique la rotation EXIF, redimensionne proprement et renvoie (data_uri, width, height)."""
-    try:
-        with Image.open(path) as im:
-            im = ImageOps.exif_transpose(im).convert("RGB")
-            w, h = im.size
-            if max(w, h) > max_side:
-                im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-                w, h = im.size
-            buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=quality, optimize=True)
-            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            return f"data:image/jpeg;base64,{b64}", w, h
-    except Exception as exc:
-        log.warning("Impossible de préparer l'image %s : %s", path, exc)
-        return None
 
 
 def _png_to_data_uri(path: Path) -> str:
@@ -164,6 +155,21 @@ def _is_portrait(row: dict[str, Any], img_dims: dict[int, tuple[int, int]]) -> b
     return _ratio(row, img_dims) < 0.95
 
 
+def _is_hero_sharp(row: dict[str, Any], audits: dict[int, PhotoAudit]) -> bool:
+    au = audits.get(int(row["fileid"]))
+    if au is None:
+        return True
+    return au.hero_eligible
+
+
+def _focus_position(row: dict[str, Any], img_dims: dict[int, tuple[int, int]], audits: dict[int, PhotoAudit]) -> str:
+    """Point focal exact issu de la détection de visages OpenCV (ne coupe jamais une tête !)."""
+    au = audits.get(int(row["fileid"]))
+    if au is not None:
+        return f"{au.focus_x_pct:.1f}% {au.focus_y_pct:.1f}%"
+    return "50% 24%" if _is_portrait(row, img_dims) else "50% 42%"
+
+
 def _render_slot(
     row: dict[str, Any],
     x: float,
@@ -172,15 +178,11 @@ def _render_slot(
     h: float,
     img_uris: dict[int, str],
     img_dims: dict[int, tuple[int, int]],
+    audits: dict[int, PhotoAudit],
     allow_cover: bool = True,
     border: bool = True,
 ) -> str:
-    """Rend une photo dans un cadre parfaitement aligné (x, y, w, h) en mm.
-
-    Utilise `object-fit: cover` avec focalisation haute (`50% 25%`) lorsque le ratio photo/cadre
-    est proche (écart <= 1.45x) pour un alignement magazine impeccable sans couper les visages.
-    Si l'écart est trop grand (ex: portrait extrême dans un cadre large), bascule en fit propre centré.
-    """
+    """Rend une photo pure (SANS aucun texte par-dessus) alignée au millimètre avec cadrage facial intelligent."""
     fid = int(row["fileid"])
     uri = img_uris.get(fid, "")
     if not uri:
@@ -188,51 +190,63 @@ def _render_slot(
     img_r = _ratio(row, img_dims)
     box_r = w / max(0.1, h)
     distortion = max(img_r / box_r, box_r / img_r)
+    pos = _focus_position(row, img_dims, audits)
+    cls = "slot" if border else "slot noborder"
 
-    if allow_cover and distortion <= 1.45:
-        fit = "cover"
-        # Focalisation haute sur les portraits pour ne jamais couper une tête
-        pos = "50% 22%" if img_r < 1.05 else "50% 42%"
-        cls = "slot" if border else "slot noborder"
+    if allow_cover and distortion <= 1.48:
         return (
             f'<div class="{cls}" style="left:{x:.2f}mm;top:{y:.2f}mm;width:{w:.2f}mm;height:{h:.2f}mm;">'
-            f'<img src="{uri}" style="width:{w:.2f}mm;height:{h:.2f}mm;object-fit:{fit};object-position:{pos};" alt="">'
+            f'<img src="{uri}" style="width:{w:.2f}mm;height:{h:.2f}mm;object-fit:cover;object-position:{pos};" alt="">'
             f"</div>"
         )
+
+    # Fit exact sans rognage excessif, centré sur le fond noir mat
+    if img_r >= box_r:
+        dw = w
+        dh = dw / max(0.1, img_r)
     else:
-        # Fit exact sans rognage excessif, centré sur le fond sombre
-        if img_r >= box_r:
-            dw = w
-            dh = dw / max(0.1, img_r)
-        else:
-            dh = h
-            dw = dh * img_r
-        dx = x + (w - dw) / 2.0
-        dy = y + (h - dh) / 2.0
-        cls = "slot" if border else "slot noborder"
-        return (
-            f'<div class="{cls}" style="left:{dx:.2f}mm;top:{dy:.2f}mm;width:{dw:.2f}mm;height:{dh:.2f}mm;">'
-            f'<img src="{uri}" style="width:{dw:.2f}mm;height:{dh:.2f}mm;object-fit:cover;" alt="">'
-            f"</div>"
+        dh = h
+        dw = dh * img_r
+    dx = x + (w - dw) / 2.0
+    dy = y + (h - dh) / 2.0
+    return (
+        f'<div class="{cls}" style="left:{dx:.2f}mm;top:{dy:.2f}mm;width:{dw:.2f}mm;height:{dh:.2f}mm;">'
+        f'<img src="{uri}" style="width:{dw:.2f}mm;height:{dh:.2f}mm;object-fit:cover;object-position:{pos};" alt="">'
+        f"</div>"
+    )
+
+
+def _font_face_css() -> str:
+    """Déclare Playfair Display & Montserrat depuis assets/fonts/ si disponibles (100 % hors-ligne)."""
+    rules: list[str] = []
+    pf_reg = FONTS_DIR / "PlayfairDisplay-Regular.ttf"
+    pf_ita = FONTS_DIR / "PlayfairDisplay-Italic.ttf"
+    mt_reg = FONTS_DIR / "Montserrat-Regular.ttf"
+    if pf_reg.exists():
+        rules.append(
+            f"@font-face {{ font-family: 'Playfair Display'; font-weight: 400 800; font-style: normal; "
+            f"src: url('file://{pf_reg.as_posix()}'); }}"
         )
+    if pf_ita.exists():
+        rules.append(
+            f"@font-face {{ font-family: 'Playfair Display'; font-weight: 400 700; font-style: italic; "
+            f"src: url('file://{pf_ita.as_posix()}'); }}"
+        )
+    if mt_reg.exists():
+        rules.append(
+            f"@font-face {{ font-family: 'Montserrat'; font-weight: 300 700; font-style: normal; "
+            f"src: url('file://{mt_reg.as_posix()}'); }}"
+        )
+    return "\n".join(rules)
 
 
-def _footer_captions(rows: list[dict[str, Any]]) -> str:
-    """Génère une ligne de légende discrète et élégante en pied de page (sans jamais polluer les photos)."""
-    seen: list[str] = []
-    for r in rows:
-        star = "★ " if r.get("is_favorite") else ""
-        c = _caption_for(r)
-        txt = f"{star}{c}" if c else ""
-        if txt and txt not in seen:
-            seen.append(txt)
-    return "   ·   ".join(seen[:3])
-
-
-# ------------------------------------------------------------------ CSS Dark Luxury
+# ------------------------------------------------------------------ CSS Dark Luxury Collector
 
 def _build_css() -> str:
+    font_faces = _font_face_css()
     return f"""
+    {font_faces}
+
     @page {{
         size: {PAGE_W_MM}mm {PAGE_H_MM}mm;
         margin: 0;
@@ -249,7 +263,7 @@ def _build_css() -> str:
         width: {PAGE_W_MM}mm;
         margin: 0;
         padding: 0;
-        font-family: 'DejaVu Sans', sans-serif;
+        font-family: 'Montserrat', 'DejaVu Sans', sans-serif;
         color: {COL_TEXT};
         background: {COL_BG};
     }}
@@ -273,7 +287,6 @@ def _build_css() -> str:
         width: {PAGE_W_MM}mm;
         height: {PAGE_H_MM}mm;
         object-fit: cover;
-        object-position: 50% 42%;
     }}
     .cover .scrim {{
         position: absolute;
@@ -282,24 +295,24 @@ def _build_css() -> str:
         height: {PAGE_H_MM}mm;
         background: linear-gradient(
             to bottom,
-            rgba(11,13,18,0.22) 0%,
-            rgba(11,13,18,0.12) 38%,
-            rgba(11,13,18,0.82) 76%,
-            rgba(11,13,18,0.97) 100%
+            rgba(9,11,16,0.20) 0%,
+            rgba(9,11,16,0.10) 38%,
+            rgba(9,11,16,0.80) 76%,
+            rgba(9,11,16,0.96) 100%
         );
     }}
     .cover .frame-line {{
         position: absolute;
         left: 10mm; top: 10mm; right: 10mm; bottom: 10mm;
-        border: 0.25mm solid rgba(212, 165, 72, 0.35);
+        border: 0.25mm solid rgba(212, 165, 72, 0.38);
     }}
     .cover .top-tag {{
         position: absolute;
         left: 20mm;
         top: 17mm;
         font-size: 7.5pt;
-        font-weight: 700;
-        letter-spacing: 3pt;
+        font-weight: 600;
+        letter-spacing: 3.5pt;
         text-transform: uppercase;
         color: {COL_GOLD};
     }}
@@ -307,7 +320,7 @@ def _build_css() -> str:
         position: absolute;
         left: 20mm;
         bottom: 20mm;
-        width: 1.4mm;
+        width: 1.2mm;
         height: 40mm;
         background: {COL_GOLD};
     }}
@@ -318,23 +331,118 @@ def _build_css() -> str:
         bottom: 19mm;
     }}
     .cover .title {{
-        font-family: 'DejaVu Serif', serif;
-        font-size: 42pt;
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
+        font-size: 46pt;
         font-weight: 700;
-        letter-spacing: 4pt;
+        letter-spacing: 5pt;
         color: {COL_TEXT};
-        line-height: 1.05;
-        margin-bottom: 4mm;
+        line-height: 1.04;
+        margin-bottom: 4.5mm;
     }}
     .cover .meta-row {{
-        font-size: 10pt;
-        letter-spacing: 1.4pt;
+        font-size: 9pt;
+        font-weight: 500;
+        letter-spacing: 2pt;
         text-transform: uppercase;
         color: #D2D8E2;
     }}
     .cover .meta-row span {{
         color: {COL_GOLD};
         margin: 0 3mm;
+    }}
+
+    /* ========== SOMMAIRE ÉDITORIAL ========== */
+    .toc-page .toc-left {{
+        position: absolute;
+        left: 18mm;
+        top: 18mm;
+        width: 92mm;
+        bottom: 18mm;
+    }}
+    .toc-page .toc-tag {{
+        font-size: 7.5pt;
+        font-weight: 600;
+        letter-spacing: 3pt;
+        text-transform: uppercase;
+        color: {COL_GOLD};
+        margin-bottom: 4mm;
+    }}
+    .toc-page .toc-title {{
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
+        font-size: 28pt;
+        font-weight: 700;
+        color: {COL_TEXT};
+        line-height: 1.1;
+        margin-bottom: 5mm;
+    }}
+    .toc-page .toc-rule {{
+        width: 22mm;
+        height: 0.7mm;
+        background: {COL_GOLD};
+        margin-bottom: 6mm;
+    }}
+    .toc-page .toc-period {{
+        font-size: 8.5pt;
+        letter-spacing: 1.5pt;
+        text-transform: uppercase;
+        color: {COL_MUTED};
+        margin-bottom: 8mm;
+    }}
+    .toc-page .toc-stats {{
+        position: absolute;
+        left: 0;
+        bottom: 0;
+        font-size: 8pt;
+        color: {COL_MUTED};
+        border-top: 0.2mm solid {COL_BORDER};
+        padding-top: 4mm;
+        width: 100%;
+        line-height: 1.6;
+    }}
+    .toc-page .toc-right {{
+        position: absolute;
+        left: 124mm;
+        right: 18mm;
+        top: 18mm;
+        bottom: 18mm;
+        border-left: 0.25mm solid {COL_BORDER};
+        padding-left: 14mm;
+    }}
+    .toc-item {{
+        position: relative;
+        padding: 2.6mm 0;
+        border-bottom: 0.2mm solid rgba(255,255,255,0.06);
+    }}
+    .toc-item .toc-num {{
+        display: inline-block;
+        width: 9mm;
+        font-size: 8pt;
+        font-weight: 700;
+        color: {COL_GOLD};
+        letter-spacing: 1pt;
+    }}
+    .toc-item .toc-name {{
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
+        font-size: 12pt;
+        font-weight: 600;
+        color: {COL_TEXT};
+    }}
+    .toc-item .toc-sub {{
+        display: block;
+        margin-left: 9mm;
+        margin-top: 0.6mm;
+        font-size: 7.2pt;
+        color: {COL_MUTED};
+        letter-spacing: 0.6pt;
+    }}
+    .toc-item .toc-folio {{
+        position: absolute;
+        right: 0;
+        top: 3mm;
+        font-size: 8.5pt;
+        font-weight: 700;
+        color: {COL_GOLD};
+        letter-spacing: 1pt;
     }}
 
     /* ========== PAGE CARTE HD ========== */
@@ -346,17 +454,16 @@ def _build_css() -> str:
     }}
     .map-page .tag {{
         font-size: 7.5pt;
-        font-weight: 700;
-        letter-spacing: 2.5pt;
+        font-weight: 600;
+        letter-spacing: 2.8pt;
         text-transform: uppercase;
         color: {COL_GOLD};
         margin-bottom: 1.5mm;
     }}
     .map-page .country-title {{
-        font-family: 'DejaVu Serif', serif;
-        font-size: 22pt;
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
+        font-size: 24pt;
         font-weight: 700;
-        letter-spacing: 1pt;
         color: {COL_TEXT};
     }}
     .map-page .gold-line {{
@@ -368,32 +475,32 @@ def _build_css() -> str:
     .map-page .map-box {{
         position: absolute;
         left: 16mm;
-        top: 37mm;
+        top: 38mm;
         width: 180mm;
-        height: 156mm;
+        height: 155mm;
         border: 0.3mm solid {COL_BORDER};
-        background: #080B10;
+        background: #06080D;
         overflow: hidden;
     }}
     .map-page .map-box img {{
         width: 180mm;
-        height: 156mm;
+        height: 155mm;
         object-fit: cover;
         display: block;
     }}
     .map-page .legend {{
         position: absolute;
         left: 202mm;
-        top: 37mm;
+        top: 38mm;
         width: 79mm;
-        height: 156mm;
+        height: 155mm;
         background: {COL_SURFACE};
         border: 0.3mm solid {COL_BORDER};
-        padding: 5.5mm 5.5mm;
+        padding: 5.5mm;
         overflow: hidden;
     }}
     .map-page .legend-title {{
-        font-size: 7.5pt;
+        font-size: 7.2pt;
         font-weight: 700;
         letter-spacing: 2pt;
         text-transform: uppercase;
@@ -403,8 +510,8 @@ def _build_css() -> str:
         border-bottom: 0.25mm solid {COL_BORDER};
     }}
     .map-page .stop {{
-        margin-bottom: 3.2mm;
-        font-size: 8pt;
+        margin-bottom: 3mm;
+        font-size: 7.8pt;
         line-height: 1.25;
     }}
     .map-page .stop-num {{
@@ -416,14 +523,14 @@ def _build_css() -> str:
         border-radius: 50%;
         background: {COL_GOLD};
         color: {COL_BG};
-        font-size: 7pt;
+        font-size: 6.8pt;
         font-weight: 700;
         margin-right: 2.2mm;
         vertical-align: middle;
     }}
     .map-page .stop-name {{
         color: {COL_TEXT};
-        font-weight: 700;
+        font-weight: 600;
         vertical-align: middle;
     }}
     .map-page .stop-date {{
@@ -433,7 +540,7 @@ def _build_css() -> str:
         color: {COL_MUTED};
     }}
 
-    /* ========== OUVERTURE CHAPITRE SPLIT ÉDITORIAL (40/60) ========== */
+    /* ========== OUVERTURE CHAPITRE SPLIT ÉDITORIAL (38/62) ========== */
     .chapter-split .left-panel {{
         position: absolute;
         left: 0; top: 0;
@@ -443,27 +550,35 @@ def _build_css() -> str:
         padding: 18mm 14mm 18mm 18mm;
     }}
     .chapter-split .big-num {{
-        font-family: 'DejaVu Serif', serif;
-        font-size: 68pt;
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
+        font-size: 76pt;
         font-weight: 700;
         color: rgba(212, 165, 72, 0.16);
-        line-height: 0.9;
-        margin-bottom: 10mm;
+        line-height: 0.85;
+        margin-bottom: 9mm;
     }}
     .chapter-split .chapter-tag {{
-        font-size: 7.5pt;
-        font-weight: 700;
-        letter-spacing: 2pt;
+        font-size: 7.2pt;
+        font-weight: 600;
+        letter-spacing: 2.2pt;
         text-transform: uppercase;
         color: {COL_GOLD};
         margin-bottom: 3.5mm;
     }}
     .chapter-split .chapter-title {{
-        font-family: 'DejaVu Serif', serif;
-        font-size: 22pt;
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
+        font-size: 25pt;
         font-weight: 700;
         color: {COL_TEXT};
-        line-height: 1.18;
+        line-height: 1.12;
+        margin-bottom: 3.5mm;
+    }}
+    .chapter-split .chapter-subtitle {{
+        font-size: 8pt;
+        font-weight: 500;
+        letter-spacing: 1.2pt;
+        text-transform: uppercase;
+        color: {COL_MUTED};
         margin-bottom: 5mm;
     }}
     .chapter-split .gold-rule {{
@@ -473,23 +588,11 @@ def _build_css() -> str:
         margin-bottom: 6mm;
     }}
     .chapter-split .intro {{
-        font-family: 'DejaVu Serif', serif;
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
         font-style: italic;
-        font-size: 9.8pt;
-        color: #CFD6E0;
-        line-height: 1.55;
-    }}
-    .chapter-split .subtitle-note {{
-        position: absolute;
-        left: 18mm;
-        right: 14mm;
-        bottom: 16mm;
-        font-size: 7.5pt;
-        letter-spacing: 1.2pt;
-        text-transform: uppercase;
-        color: {COL_MUTED};
-        border-top: 0.2mm solid {COL_BORDER};
-        padding-top: 3mm;
+        font-size: 10.2pt;
+        color: #D6DCE6;
+        line-height: 1.58;
     }}
     .chapter-split .right-photo {{
         position: absolute;
@@ -503,7 +606,6 @@ def _build_css() -> str:
         width: 185mm;
         height: {PAGE_H_MM}mm;
         object-fit: cover;
-        object-position: 50% 35%;
         display: block;
     }}
 
@@ -514,7 +616,6 @@ def _build_css() -> str:
         width: {PAGE_W_MM}mm;
         height: {PAGE_H_MM}mm;
         object-fit: cover;
-        object-position: 50% 35%;
     }}
     .chapter-hero .scrim {{
         position: absolute;
@@ -523,10 +624,10 @@ def _build_css() -> str:
         height: {PAGE_H_MM}mm;
         background: linear-gradient(
             to bottom,
-            rgba(11,13,18,0.12) 0%,
-            rgba(11,13,18,0.28) 48%,
-            rgba(11,13,18,0.88) 82%,
-            rgba(11,13,18,0.97) 100%
+            rgba(9,11,16,0.10) 0%,
+            rgba(9,11,16,0.24) 48%,
+            rgba(9,11,16,0.86) 80%,
+            rgba(9,11,16,0.97) 100%
         );
     }}
     .chapter-hero .content {{
@@ -537,37 +638,37 @@ def _build_css() -> str:
     }}
     .chapter-hero .chapter-tag {{
         font-size: 8pt;
-        font-weight: 700;
-        letter-spacing: 2.2pt;
+        font-weight: 600;
+        letter-spacing: 2.5pt;
         text-transform: uppercase;
         color: {COL_GOLD};
         margin-bottom: 3mm;
     }}
     .chapter-hero .chapter-title {{
-        font-family: 'DejaVu Serif', serif;
-        font-size: 28pt;
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
+        font-size: 32pt;
         font-weight: 700;
         color: {COL_TEXT};
-        line-height: 1.12;
+        line-height: 1.1;
         margin-bottom: 3.5mm;
     }}
     .chapter-hero .intro {{
-        font-family: 'DejaVu Serif', serif;
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
         font-style: italic;
-        font-size: 10.5pt;
-        color: #E2E7EF;
-        line-height: 1.48;
-        max-width: 210mm;
+        font-size: 11pt;
+        color: #E4E9F1;
+        line-height: 1.5;
+        max-width: 215mm;
     }}
 
-    /* ========== PAGES GALERIE DARK LUXURY ========== */
+    /* ========== PAGES GALERIE PURES (ZÉRO LÉGENDE SUR LES PHOTOS) ========== */
     .gal-header-left {{
         position: absolute;
         left: {MARGIN_X}mm;
         top: {HEADER_Y}mm;
-        font-size: 7pt;
-        font-weight: 700;
-        letter-spacing: 1.8pt;
+        font-size: 6.8pt;
+        font-weight: 600;
+        letter-spacing: 2pt;
         text-transform: uppercase;
         color: {COL_GOLD};
     }}
@@ -575,8 +676,8 @@ def _build_css() -> str:
         position: absolute;
         right: {MARGIN_X}mm;
         top: {HEADER_Y}mm;
-        font-size: 7pt;
-        letter-spacing: 1.8pt;
+        font-size: 6.8pt;
+        letter-spacing: 2pt;
         text-transform: uppercase;
         color: {COL_MUTED};
     }}
@@ -584,15 +685,15 @@ def _build_css() -> str:
         position: absolute;
         left: {MARGIN_X}mm;
         right: {MARGIN_X}mm;
-        top: 13mm;
+        top: 12.2mm;
         height: 0.2mm;
         background: {COL_BORDER};
     }}
     .slot {{
         position: absolute;
         overflow: hidden;
-        background: #06080C;
-        border: 0.2mm solid rgba(255, 255, 255, 0.08);
+        background: #05070A;
+        border: 0.2mm solid rgba(255, 255, 255, 0.07);
     }}
     .slot.noborder {{
         border: none;
@@ -600,99 +701,36 @@ def _build_css() -> str:
     .slot img {{
         display: block;
     }}
-    .gal-footer-caption {{
-        position: absolute;
-        left: {MARGIN_X}mm;
-        right: 34mm;
-        bottom: 5.5mm;
-        font-family: 'DejaVu Serif', serif;
-        font-style: italic;
-        font-size: 7.5pt;
-        color: {COL_MUTED};
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }}
     .gal-page-num {{
         position: absolute;
         right: {MARGIN_X}mm;
-        bottom: 5.5mm;
-        font-size: 7.5pt;
+        bottom: 4.5mm;
+        font-size: 7.2pt;
         letter-spacing: 1.5pt;
         color: {COL_GOLD};
-        font-weight: 700;
-    }}
-
-    /* ========== PLEINE PAGE PLEIN BORD (FULL-BLEED) ========== */
-    .full-bleed-caption {{
-        position: absolute;
-        left: 14mm;
-        bottom: 10mm;
-        background: rgba(11, 13, 18, 0.72);
-        border-left: 0.9mm solid {COL_GOLD};
-        padding: 2.2mm 4.5mm;
-        font-family: 'DejaVu Serif', serif;
-        font-style: italic;
-        font-size: 8.5pt;
-        color: #E8EDF4;
+        font-weight: 600;
     }}
     .full-bleed-num {{
         position: absolute;
-        right: 12mm;
-        bottom: 10mm;
-        background: rgba(11, 13, 18, 0.72);
-        padding: 1.8mm 3mm;
-        font-size: 7.5pt;
-        font-weight: 700;
-        letter-spacing: 1.2pt;
-        color: {COL_GOLD};
-    }}
-
-    /* ========== SPLIT MAGAZINE ASYMÉTRIQUE (65/35) ========== */
-    .mag-aside {{
-        position: absolute;
-        left: 204mm;
-        top: 118mm;
-        width: 79mm;
-    }}
-    .mag-aside .aside-rule {{
-        width: 16mm;
-        height: 0.7mm;
-        background: {COL_GOLD};
-        margin-bottom: 3.5mm;
-    }}
-    .mag-aside .aside-place {{
-        font-family: 'DejaVu Serif', serif;
-        font-size: 13pt;
-        font-weight: 700;
-        color: {COL_TEXT};
-        line-height: 1.2;
-        margin-bottom: 2mm;
-    }}
-    .mag-aside .aside-date {{
-        font-size: 7.5pt;
+        right: 11mm;
+        bottom: 8mm;
+        background: rgba(9, 11, 16, 0.58);
+        padding: 1.4mm 2.8mm;
+        font-size: 7pt;
+        font-weight: 600;
         letter-spacing: 1.4pt;
-        text-transform: uppercase;
         color: {COL_GOLD};
-        margin-bottom: 3mm;
-    }}
-    .mag-aside .aside-chapter {{
-        font-family: 'DejaVu Serif', serif;
-        font-style: italic;
-        font-size: 8.5pt;
-        color: {COL_MUTED};
-        line-height: 1.45;
     }}
 
     /* ========== CLÔTURE ========== */
     .closing .frame-line {{
         position: absolute;
         left: 14mm; top: 14mm; right: 14mm; bottom: 14mm;
-        border: 0.25mm solid rgba(212, 165, 72, 0.28);
+        border: 0.25mm solid rgba(212, 165, 72, 0.30);
     }}
     .closing .box {{
         position: absolute;
-        left: 30mm; right: 30mm; top: 76mm;
+        left: 30mm; right: 30mm; top: 74mm;
         text-align: center;
     }}
     .closing .gold-line {{
@@ -702,54 +740,63 @@ def _build_css() -> str:
         margin: 0 auto 7mm auto;
     }}
     .closing .country-title {{
-        font-family: 'DejaVu Serif', serif;
-        font-size: 32pt;
+        font-family: 'Playfair Display', 'DejaVu Serif', serif;
+        font-size: 36pt;
         font-weight: 700;
-        letter-spacing: 4pt;
+        letter-spacing: 5pt;
         color: {COL_TEXT};
-        margin-bottom: 4mm;
+        margin-bottom: 4.5mm;
     }}
     .closing .period {{
-        font-size: 10pt;
-        letter-spacing: 2pt;
+        font-size: 9.5pt;
+        letter-spacing: 2.5pt;
         text-transform: uppercase;
         color: {COL_GOLD};
         margin-bottom: 4mm;
     }}
     .closing .stats {{
-        font-size: 9pt;
+        font-size: 8.5pt;
         color: {COL_MUTED};
-        letter-spacing: 0.6pt;
+        letter-spacing: 0.8pt;
     }}
     """
 
 
 def _gallery_page_html(
     country_name: str,
-    ch_title: str,
+    header_title: str,
     inner_blocks: str,
-    footer_caption: str,
     page_num: int,
 ) -> str:
     return f"""
     <div class="page">
-        <div class="gal-header-left">{_esc(ch_title)}</div>
+        <div class="gal-header-left">{_esc(header_title)}</div>
         <div class="gal-header-right">{_esc(country_name)}</div>
         <div class="gal-rule"></div>
         {inner_blocks}
-        <div class="gal-footer-caption">{_esc(footer_caption)}</div>
         <div class="gal-page-num">{page_num:02d}</div>
     </div>
     """
 
 
-def _pick_best_hero(rows: list[dict[str, Any]], img_dims: dict[int, tuple[int, int]]) -> int:
+def _pick_best_hero(
+    rows: list[dict[str, Any]],
+    img_dims: dict[int, tuple[int, int]],
+    audits: dict[int, PhotoAudit],
+) -> int:
+    """Choisit LA photo la plus nette (hero_eligible prioritaire!), paysage, et mieux notée comme Hero."""
     best_idx = 0
-    best_key = (-1, -1.0)
+    best_key = (-1, -1, -1.0)
     for i, r in enumerate(rows):
+        fid = int(r["fileid"])
+        au = audits.get(fid)
+        sharp_ok = 1 if (au is None or au.hero_eligible) else 0
         land = 1 if _is_landscape(r, img_dims) else 0
-        score = float(r.get("ai_score") or r.get("quality_score") or 50.0) + (30.0 if r.get("is_favorite") else 0.0)
-        key = (land, score)
+        hd_q = au.hd_quality if au is not None else 70.0
+        ai_q = float(r.get("ai_score") or r.get("quality_score") or 50.0)
+        fav = 25.0 if r.get("is_favorite") else 0.0
+        score = 0.55 * ai_q + 0.45 * hd_q + fav
+        key = (sharp_ok, land, score)
         if key > best_key:
             best_key = key
             best_idx = i
@@ -759,13 +806,14 @@ def _pick_best_hero(rows: list[dict[str, Any]], img_dims: dict[int, tuple[int, i
 def _build_clean_chapters(
     rows: list[dict[str, Any]],
     highlights: list[dict[str, Any]] | None = None,
-    min_chapter_photos: int = 4,
+    step_dates: dict[str, str] | None = None,
+    min_chapter_photos: int = 5,
 ) -> list[tuple[str, list[dict[str, Any]]]]:
-    """Regroupe les photos en chapitres cohérents sans fragmentation ni micro-chapitres vides."""
-    # 1. Regrouper par libellé dans l'ordre de première apparition (évite les allers-retours Ubud -> A -> Ubud)
+    """Regroupe les photos en chapitres cohérents et triés STRICTEMENT dans l'ordre chronologique."""
+    ordered_rows = sorted(rows, key=lambda r: _chrono_key(r, step_dates))
     grouped: dict[str, list[dict[str, Any]]] = {}
     order: list[str] = []
-    for r in rows:
+    for r in ordered_rows:
         lbl = _chapter_label(r, highlights)
         if lbl not in grouped:
             grouped[lbl] = []
@@ -776,7 +824,7 @@ def _build_clean_chapters(
     if len(raw_chapters) <= 1:
         return raw_chapters
 
-    # 2. Fusionner les micro-chapitres (< min_chapter_photos, hors Moments Clés ★) dans le chapitre voisin
+    # Fusionner les micro-chapitres (< min_chapter_photos, hors Moments Clés ★) dans le chapitre chronologique voisin
     merged: list[tuple[str, list[dict[str, Any]]]] = []
     for lbl, items in raw_chapters:
         is_hl = lbl.startswith("★ ")
@@ -785,72 +833,85 @@ def _build_clean_chapters(
         else:
             merged.append((lbl, list(items)))
 
-    # Si le tout premier chapitre est trop petit et suivi d'un chapitre normal, le fusionner dans le suivant
     if len(merged) >= 2 and not merged[0][0].startswith("★ ") and len(merged[0][1]) < min_chapter_photos:
         if not merged[1][0].startswith("★ "):
             merged[1] = (merged[1][0], merged[0][1] + merged[1][1])
             merged.pop(0)
 
-    return merged
-
-
-def _display_chapter_parts(ch_title: str) -> tuple[str, str]:
-    """Sépare un titre interne ('2023-06 · Ubud' ou '★ 7 Juillet 2023 — Anniversaire de Célian') en (date_label, titre_propre)."""
-    if ch_title.startswith("★ "):
-        body = ch_title[2:].strip()
-        if " — " in body:
-            d_part, t_part = body.split(" — ", 1)
-            return d_part.strip(), t_part.strip()
-        return "", body
-    if " · " in ch_title:
-        ym, place = ch_title.split(" · ", 1)
-        if len(ym) == 7 and ym[4] == "-" and ym[5:7] in MONTHS_FR:
-            return f"{MONTHS_FR[ym[5:7]]} {ym[:4]}", place.strip()
-        return ym.strip(), place.strip()
-    return "", ch_title.strip()
+    # Re-trier chaque chapitre à la seconde près + trier les chapitres eux-mêmes chronologiquement
+    clean: list[tuple[str, list[dict[str, Any]]]] = []
+    for lbl, items in merged:
+        items_sorted = sorted(items, key=lambda r: _chrono_key(r, step_dates))
+        clean.append((lbl, items_sorted))
+    clean.sort(key=lambda pair: _chrono_key(pair[1][0], step_dates))
+    return clean
 
 
 def _render_planned_page(
     layout: str,
     page_rows: list[dict[str, Any]],
-    caption: str,
     country_name: str,
-    ch_title: str,
+    header_title: str,
     img_uris: dict[int, str],
     img_dims: dict[int, tuple[int, int]],
+    audits: dict[int, PhotoAudit],
     page_num: int,
 ) -> str:
-    """Rend une page selon un gabarit décidé par Gemini Pro (avec légende éditoriale sur mesure)."""
-    cap_final = caption or _footer_captions(page_rows)
+    """Rend une page galerie 100 % pure (zéro légende sur/sous les photos) selon 7 gabarits pro."""
+    # Sécurité anti-flou : ne jamais afficher en full_bleed une photo non ultra-nette
     if layout == "full_bleed" and len(page_rows) == 1:
         r0 = page_rows[0]
-        if _is_portrait(r0, img_dims):
-            slot = _render_slot(r0, 0.0, 0.0, 192.0, PAGE_H_MM, img_uris, img_dims, allow_cover=False, border=False)
-            place = r0.get("city_name") or r0.get("step_name") or country_name
-            d_fr = _format_date_fr(r0.get("taken_at")) if r0.get("taken_source") in ("exif", "filename") else ""
-            aside = (
-                f'<div class="mag-aside">'
-                f'<div class="aside-rule"></div>'
-                f'<div class="aside-place">{_esc(place)}</div>'
-                + (f'<div class="aside-date">{_esc(d_fr)}</div>' if d_fr else "")
-                + f'<div class="aside-chapter">{_esc(cap_final)}</div>'
-                f"</div>"
-                f'<div class="gal-page-num">{page_num:02d}</div>'
-            )
-            return f'<div class="page">{slot}{aside}</div>'
-        slot = _render_slot(r0, 0.0, 0.0, PAGE_W_MM, PAGE_H_MM, img_uris, img_dims, allow_cover=True, border=False)
-        star = "★ " if r0.get("is_favorite") else ""
-        cap_html = f'<div class="full-bleed-caption">{_esc(star + cap_final)}</div>' if cap_final else ""
-        return f'<div class="page">{slot}{cap_html}<div class="full-bleed-num">{page_num:02d}</div></div>'
+        if not _is_hero_sharp(r0, audits) or _is_portrait(r0, img_dims):
+            layout = "cinema_wide"
+
+    if layout == "full_bleed" and len(page_rows) == 1:
+        r0 = page_rows[0]
+        slot = _render_slot(r0, 0.0, 0.0, PAGE_W_MM, PAGE_H_MM, img_uris, img_dims, audits, allow_cover=True, border=False)
+        return f'<div class="page">{slot}<div class="full-bleed-num">{page_num:02d}</div></div>'
+
+    if layout == "cinema_wide" and len(page_rows) == 1:
+        r0 = page_rows[0]
+        # Grande photo centrée avec larges marges noires galerie (jamais de rognage)
+        pad_x = 24.0 if _is_landscape(r0, img_dims) else 62.0
+        pad_y = 8.0
+        slot = _render_slot(
+            r0,
+            MARGIN_X + pad_x,
+            CONTENT_TOP + pad_y,
+            CONTENT_W - 2 * pad_x,
+            CONTENT_H - 2 * pad_y,
+            img_uris,
+            img_dims,
+            audits,
+            allow_cover=False,
+        )
+        return _gallery_page_html(country_name, header_title, slot, page_num)
 
     if layout == "diptyque" and len(page_rows) == 2:
         col_w = (CONTENT_W - GUTTER) / 2.0
         both_land = _is_landscape(page_rows[0], img_dims) and _is_landscape(page_rows[1], img_dims)
-        box_h = 100.0 if both_land else CONTENT_H
+        box_h = 102.0 if both_land else CONTENT_H
         box_y = CONTENT_TOP + (CONTENT_H - box_h) / 2.0
-        s0 = _render_slot(page_rows[0], MARGIN_X, box_y, col_w, box_h, img_uris, img_dims)
-        s1 = _render_slot(page_rows[1], MARGIN_X + col_w + GUTTER, box_y, col_w, box_h, img_uris, img_dims)
-        return _gallery_page_html(country_name, ch_title, s0 + s1, cap_final, page_num)
+        s0 = _render_slot(page_rows[0], MARGIN_X, box_y, col_w, box_h, img_uris, img_dims, audits)
+        s1 = _render_slot(page_rows[1], MARGIN_X + col_w + GUTTER, box_y, col_w, box_h, img_uris, img_dims, audits)
+        return _gallery_page_html(country_name, header_title, s0 + s1, page_num)
+
+    if layout == "mosaic_3_top" and len(page_rows) == 3:
+        # 1 grande panoramique paysage en haut (56% hauteur) + 2 photos côte à côte en bas (44% hauteur)
+        # Mettre la photo paysage la plus large/nette en haut !
+        best_top = max(
+            range(3),
+            key=lambda k: (1 if _is_landscape(page_rows[k], img_dims) else 0, 1 if _is_hero_sharp(page_rows[k], audits) else 0),
+        )
+        top_row = page_rows[best_top]
+        bot_rows = [page_rows[k] for k in range(3) if k != best_top]
+        top_h = 102.0
+        bot_h = CONTENT_H - top_h - GUTTER
+        bot_w = (CONTENT_W - GUTTER) / 2.0
+        s_top = _render_slot(top_row, MARGIN_X, CONTENT_TOP, CONTENT_W, top_h, img_uris, img_dims, audits)
+        s_b1 = _render_slot(bot_rows[0], MARGIN_X, CONTENT_TOP + top_h + GUTTER, bot_w, bot_h, img_uris, img_dims, audits)
+        s_b2 = _render_slot(bot_rows[1], MARGIN_X + bot_w + GUTTER, CONTENT_TOP + top_h + GUTTER, bot_w, bot_h, img_uris, img_dims, audits)
+        return _gallery_page_html(country_name, header_title, s_top + s_b1 + s_b2, page_num)
 
     if layout in ("triptyque_left", "triptyque_right") and len(page_rows) == 3:
         big_row, s_row1, s_row2 = page_rows[0], page_rows[1], page_rows[2]
@@ -858,17 +919,17 @@ def _render_planned_page(
         small_w = CONTENT_W - big_w - GUTTER
         small_h = (CONTENT_H - GUTTER) / 2.0
         if layout == "triptyque_left":
-            s_big = _render_slot(big_row, MARGIN_X, CONTENT_TOP, big_w, CONTENT_H, img_uris, img_dims)
+            s_big = _render_slot(big_row, MARGIN_X, CONTENT_TOP, big_w, CONTENT_H, img_uris, img_dims, audits)
             rx = MARGIN_X + big_w + GUTTER
-            s1 = _render_slot(s_row1, rx, CONTENT_TOP, small_w, small_h, img_uris, img_dims)
-            s2 = _render_slot(s_row2, rx, CONTENT_TOP + small_h + GUTTER, small_w, small_h, img_uris, img_dims)
+            s1 = _render_slot(s_row1, rx, CONTENT_TOP, small_w, small_h, img_uris, img_dims, audits)
+            s2 = _render_slot(s_row2, rx, CONTENT_TOP + small_h + GUTTER, small_w, small_h, img_uris, img_dims, audits)
         else:
-            s1 = _render_slot(s_row1, MARGIN_X, CONTENT_TOP, small_w, small_h, img_uris, img_dims)
-            s2 = _render_slot(s_row2, MARGIN_X, CONTENT_TOP + small_h + GUTTER, small_w, small_h, img_uris, img_dims)
-            s_big = _render_slot(big_row, MARGIN_X + small_w + GUTTER, CONTENT_TOP, big_w, CONTENT_H, img_uris, img_dims)
-        return _gallery_page_html(country_name, ch_title, s_big + s1 + s2, cap_final, page_num)
+            s1 = _render_slot(s_row1, MARGIN_X, CONTENT_TOP, small_w, small_h, img_uris, img_dims, audits)
+            s2 = _render_slot(s_row2, MARGIN_X, CONTENT_TOP + small_h + GUTTER, small_w, small_h, img_uris, img_dims, audits)
+            s_big = _render_slot(big_row, MARGIN_X + small_w + GUTTER, CONTENT_TOP, big_w, CONTENT_H, img_uris, img_dims, audits)
+        return _gallery_page_html(country_name, header_title, s_big + s1 + s2, page_num)
 
-    # Fallback / Quad (jusqu'à 4 photos)
+    # Grille 2×2 parfaitement alignée (jusqu'à 4 photos)
     cell_w = (CONTENT_W - GUTTER) / 2.0
     cell_h = (CONTENT_H - GUTTER) / 2.0
     coords = [
@@ -878,11 +939,11 @@ def _render_planned_page(
         (MARGIN_X + cell_w + GUTTER, CONTENT_TOP + cell_h + GUTTER),
     ]
     blocks = "".join(
-        _render_slot(page_rows[k], cx, cy, cell_w, cell_h, img_uris, img_dims)
+        _render_slot(page_rows[k], cx, cy, cell_w, cell_h, img_uris, img_dims, audits)
         for k, (cx, cy) in enumerate(coords)
         if k < len(page_rows)
     )
-    return _gallery_page_html(country_name, ch_title, blocks, cap_final, page_num)
+    return _gallery_page_html(country_name, header_title, blocks, page_num)
 
 
 def _build_html(
@@ -891,24 +952,25 @@ def _build_html(
     chapters: list[tuple[str, list[dict[str, Any]]]],
     img_uris: dict[int, str],
     img_dims: dict[int, tuple[int, int]],
+    audits: dict[int, PhotoAudit],
     map_data_uri: str | None,
     stops: list[dict[str, Any]],
     chapter_plans: dict[str, dict[str, Any]],
 ) -> tuple[str, int]:
-    """Construit le document HTML complet Dark Luxury et retourne (html, nb_pages_exact)."""
+    """Construit le document HTML complet Collector (Couverture -> Sommaire -> Carte -> Chapitres -> Clôture)."""
     css = _build_css()
-    pages_html: list[str] = []
     all_rows = [r for _, items in chapters for r in items]
 
     # ---------- 1. Couverture Collector ----------
     cover_img = ""
     if all_rows:
-        cover_row = all_rows[_pick_best_hero(all_rows, img_dims)]
+        cover_row = all_rows[_pick_best_hero(all_rows, img_dims, audits)]
         cover_uri = img_uris.get(int(cover_row["fileid"]), "")
+        cover_pos = _focus_position(cover_row, img_dims, audits)
         if cover_uri:
-            cover_img = f'<img class="bg-image" src="{cover_uri}" alt="">'
+            cover_img = f'<img class="bg-image" src="{cover_uri}" style="object-position:{cover_pos};" alt="">'
 
-    pages_html.append(f"""
+    cover_html = f"""
     <div class="page cover">
         {cover_img}
         <div class="scrim"></div>
@@ -922,9 +984,9 @@ def _build_html(
             </div>
         </div>
     </div>
-    """)
+    """
 
-    # ---------- 2. Carte Satellite HD & Parcours ----------
+    # ---------- 3. Carte Satellite HD (Page 3, juste après Sommaire) ----------
     map_img_html = f'<img src="{map_data_uri}" alt="">' if map_data_uri else ""
     stops_html = ""
     if stops:
@@ -939,15 +1001,16 @@ def _build_html(
             )
     else:
         for idx, (ch_name, items) in enumerate(chapters[:12], start=1):
+            _, disp = _display_chapter_parts(ch_name)
             stops_html += (
                 f'<div class="stop">'
                 f'<span class="stop-num">{idx:02d}</span>'
-                f'<span class="stop-name">{_esc(ch_name[:24])}</span>'
+                f'<span class="stop-name">{_esc(disp[:24])}</span>'
                 f'<span class="stop-date">{len(items)} photos</span>'
                 f"</div>"
             )
 
-    pages_html.append(f"""
+    map_html = f"""
     <div class="page map-page">
         <div class="header">
             <div class="tag">Itinéraire du Voyage</div>
@@ -960,39 +1023,53 @@ def _build_html(
             {stops_html}
         </div>
     </div>
-    """)
+    """
 
-    # ---------- 3. Chapitres & Galeries ----------
-    page_num = 2
+    # ---------- 4. Chapitres & Galeries (commencent à la page 4) ----------
+    body_pages: list[str] = []
+    toc_entries: list[dict[str, Any]] = []
+    page_num = 3  # 1=Couverture, 2=Sommaire, 3=Carte
     last_was_chapter_open = False
+
     for ch_idx, (ch_title, ch_rows) in enumerate(chapters, start=1):
         is_special_hl = ch_title.startswith("★ ")
         plan = chapter_plans.get(ch_title) or {}
         working_rows = list(ch_rows)
         date_lbl, display_title = _display_chapter_parts(ch_title)
         header_title = f"★ {display_title}" if is_special_hl else display_title
+        chapter_start_page = page_num + 1
 
-        # Ouverture de chapitre UNIQUEMENT si assez de photos pour avoir une vraie galerie derrière
-        # et JAMAIS deux ouvertures de chapitre consécutives !
+        toc_entries.append({
+            "num": ch_idx,
+            "title": header_title,
+            "date": date_lbl,
+            "subtitle": plan.get("subtitle") or f"{len(ch_rows)} photographies",
+            "page": chapter_start_page,
+        })
+
+        # Ouverture de chapitre (uniquement s'il reste de vraies pages de galerie derrière, jamais 2 à la suite)
         can_open = (len(working_rows) >= 4 or (is_special_hl and len(working_rows) >= 2)) and not last_was_chapter_open
         if can_open:
             planned_hero_fid = plan.get("hero_fileid")
             h_idx = next(
-                (i for i, rr in enumerate(working_rows) if int(rr["fileid"]) == planned_hero_fid),
-                _pick_best_hero(working_rows, img_dims),
+                (
+                    i for i, rr in enumerate(working_rows)
+                    if int(rr["fileid"]) == planned_hero_fid and _is_hero_sharp(rr, audits)
+                ),
+                _pick_best_hero(working_rows, img_dims, audits),
             )
             hero = working_rows.pop(h_idx)
             hero_uri = img_uris.get(int(hero["fileid"]), "")
+            hero_pos = _focus_position(hero, img_dims, audits)
             intro_text = plan.get("intro") or ""
-            subtitle_text = plan.get("subtitle") or _caption_for(hero)
-            hero_caption = plan.get("hero_caption") or _caption_for(hero)
+            subtitle_text = plan.get("subtitle") or ""
 
             if is_special_hl:
-                hero_img = f'<img class="hero-image" src="{hero_uri}" alt="">' if hero_uri else ""
+                hero_img = f'<img class="hero-image" src="{hero_uri}" style="object-position:{hero_pos};" alt="">' if hero_uri else ""
                 tag_line = f"★ Moment Clé · {date_lbl}" if date_lbl else f"★ Moment Clé · Chapitre {ch_idx:02d}"
-                if plan.get("subtitle"):
-                    tag_line += f" — {plan['subtitle'].upper()}"
-                pages_html.append(f"""
+                if subtitle_text:
+                    tag_line += f" — {subtitle_text.upper()}"
+                body_pages.append(f"""
                 <div class="page chapter-hero">
                     {hero_img}
                     <div class="scrim"></div>
@@ -1004,17 +1081,17 @@ def _build_html(
                 </div>
                 """)
             else:
-                hero_img = f'<img src="{hero_uri}" alt="">' if hero_uri else ""
+                hero_img = f'<img src="{hero_uri}" style="object-position:{hero_pos};" alt="">' if hero_uri else ""
                 tag_meta = f"Chapitre {ch_idx:02d} · {date_lbl}" if date_lbl else f"Chapitre {ch_idx:02d} · {country_name}"
-                pages_html.append(f"""
+                body_pages.append(f"""
                 <div class="page chapter-split">
                     <div class="left-panel">
                         <div class="big-num">{ch_idx:02d}</div>
                         <div class="chapter-tag">{_esc(tag_meta)}</div>
                         <div class="chapter-title">{_esc(display_title)}</div>
+                        {f'<div class="chapter-subtitle">{_esc(subtitle_text)}</div>' if subtitle_text else ''}
                         <div class="gold-rule"></div>
                         {f'<div class="intro">{_esc(intro_text)}</div>' if intro_text else ''}
-                        <div class="subtitle-note">{_esc(hero_caption or subtitle_text)}</div>
                     </div>
                     <div class="right-photo">{hero_img}</div>
                 </div>
@@ -1022,7 +1099,7 @@ def _build_html(
             page_num += 1
             last_was_chapter_open = True
 
-        # 3a. Pages conçues par le Directeur Artistique Gemini Pro (si storyboard disponible)
+        # Pages conçues par Gemini Pro (avec préservation de TOUTES les photos nettes du chapitre)
         planned_pages = plan.get("pages") or []
         if planned_pages:
             row_by_fid = {int(r["fileid"]): r for r in working_rows}
@@ -1035,25 +1112,22 @@ def _build_html(
                     used_fids.add(int(pr["fileid"]))
                 page_num += 1
                 last_was_chapter_open = False
-                pages_html.append(
+                body_pages.append(
                     _render_planned_page(
                         pg.get("layout", "diptyque"),
                         p_rows,
-                        pg.get("caption", ""),
                         country_name,
                         header_title,
                         img_uris,
                         img_dims,
+                        audits,
                         page_num,
                     )
                 )
-            # Garder seulement les favoris ou Moments Clés éventuellement non placés par le storyboard
-            working_rows = [
-                r for r in working_rows
-                if int(r["fileid"]) not in used_fids and (r.get("is_favorite") or is_special_hl)
-            ]
+            # Placer aussi les éventuelles photos nettes oubliées par le JSON Gemini (on ne perd rien !)
+            working_rows = [r for r in working_rows if int(r["fileid"]) not in used_fids]
 
-        # 3b. Pages de galerie automatiques (repli si pas de storyboard Gemini ou reliquat favoris/moments clés)
+        # Moteur de mise en page automatique varié (7 gabarits) pour le reste / repli
         idx = 0
         n = len(working_rows)
         layout_cycle = 0
@@ -1063,46 +1137,84 @@ def _build_html(
             r0 = working_rows[idx]
             page_num += 1
 
-            if (rem == 1 and _is_landscape(r0, img_dims)) or (
-                r0.get("is_favorite") and _is_landscape(r0, img_dims)
-            ) or (layout_cycle % 5 == 3 and _is_landscape(r0, img_dims) and rem >= 4):
-                pages_html.append(
-                    _render_planned_page("full_bleed", [r0], "", country_name, header_title, img_uris, img_dims, page_num)
+            if (rem == 1 and _is_landscape(r0, img_dims) and _is_hero_sharp(r0, audits)) or (
+                r0.get("is_favorite") and _is_landscape(r0, img_dims) and _is_hero_sharp(r0, audits)
+            ) or (layout_cycle % 6 == 4 and _is_landscape(r0, img_dims) and _is_hero_sharp(r0, audits) and rem >= 4):
+                body_pages.append(
+                    _render_planned_page("full_bleed", [r0], country_name, header_title, img_uris, img_dims, audits, page_num)
                 )
                 idx += 1
             elif rem == 1:
-                pages_html.append(
-                    _render_planned_page("full_bleed", [r0], "", country_name, header_title, img_uris, img_dims, page_num)
+                body_pages.append(
+                    _render_planned_page("cinema_wide", [r0], country_name, header_title, img_uris, img_dims, audits, page_num)
                 )
                 idx += 1
-            elif rem == 2 or (layout_cycle % 4 == 0 and rem >= 2) or (
+            elif rem == 2 or (layout_cycle % 5 == 0 and rem >= 2) or (
                 rem >= 2 and _is_portrait(working_rows[idx], img_dims) and _is_portrait(working_rows[idx + 1], img_dims)
             ):
-                pages_html.append(
-                    _render_planned_page("diptyque", working_rows[idx: idx + 2], "", country_name, header_title, img_uris, img_dims, page_num)
+                body_pages.append(
+                    _render_planned_page("diptyque", working_rows[idx: idx + 2], country_name, header_title, img_uris, img_dims, audits, page_num)
                 )
                 idx += 2
-            elif rem == 3 or (layout_cycle % 4 in (1, 2) and rem >= 3):
+            elif rem == 3 or (layout_cycle % 5 in (1, 2) and rem >= 3):
                 trio = [working_rows[idx], working_rows[idx + 1], working_rows[idx + 2]]
-                p_idx = next((k for k, rr in enumerate(trio) if _is_portrait(rr, img_dims)), 0)
-                ordered_trio = [trio[p_idx]] + [rr for k, rr in enumerate(trio) if k != p_idx]
-                ly = "triptyque_left" if layout_cycle % 2 == 0 else "triptyque_right"
-                pages_html.append(
-                    _render_planned_page(ly, ordered_trio, "", country_name, header_title, img_uris, img_dims, page_num)
-                )
+                all_land = all(_is_landscape(rr, img_dims) for rr in trio)
+                if all_land and layout_cycle % 3 == 0:
+                    body_pages.append(
+                        _render_planned_page("mosaic_3_top", trio, country_name, header_title, img_uris, img_dims, audits, page_num)
+                    )
+                else:
+                    p_idx = next((k for k, rr in enumerate(trio) if _is_portrait(rr, img_dims)), 0)
+                    ordered_trio = [trio[p_idx]] + [rr for k, rr in enumerate(trio) if k != p_idx]
+                    ly = "triptyque_left" if layout_cycle % 2 == 0 else "triptyque_right"
+                    body_pages.append(
+                        _render_planned_page(ly, ordered_trio, country_name, header_title, img_uris, img_dims, audits, page_num)
+                    )
                 idx += 3
             else:
                 quad = working_rows[idx: idx + 4]
-                pages_html.append(
-                    _render_planned_page("quad", quad, "", country_name, header_title, img_uris, img_dims, page_num)
+                body_pages.append(
+                    _render_planned_page("quad", quad, country_name, header_title, img_uris, img_dims, audits, page_num)
                 )
                 idx += len(quad)
 
             layout_cycle += 1
 
-    # ---------- 4. Page de Clôture Collector ----------
+    # ---------- 2. Sommaire Éditorial (avec numéros de pages exacts !) ----------
+    toc_items_html = ""
+    for ent in toc_entries[:11]:
+        sub_txt = f"{ent['date']} · {ent['subtitle']}" if ent["date"] else ent["subtitle"]
+        toc_items_html += (
+            f'<div class="toc-item">'
+            f'<span class="toc-num">{ent["num"]:02d}</span>'
+            f'<span class="toc-name">{_esc(ent["title"])}</span>'
+            f'<span class="toc-folio">{ent["page"]:02d}</span>'
+            f'<span class="toc-sub">{_esc(sub_txt[:72])}</span>'
+            f"</div>"
+        )
+
+    toc_html = f"""
+    <div class="page toc-page">
+        <div class="toc-left">
+            <div class="toc-tag">Sommaire</div>
+            <div class="toc-title">{_esc(country_name)}</div>
+            <div class="toc-rule"></div>
+            <div class="toc-period">{_esc(period_str)}</div>
+            <div class="toc-stats">
+                {len(all_rows)} photographies sélectionnées<br>
+                {len(chapters)} chapitres chronologiques<br>
+                {page_num + 1} pages · Édition Collector
+            </div>
+        </div>
+        <div class="toc-right">
+            {toc_items_html}
+        </div>
+    </div>
+    """
+
+    # ---------- 5. Clôture ----------
     page_num += 1
-    pages_html.append(f"""
+    closing_html = f"""
     <div class="page closing">
         <div class="frame-line"></div>
         <div class="box">
@@ -1110,12 +1222,13 @@ def _build_html(
             <div class="country-title">{_esc(country_name.upper())}</div>
             <div class="period">{_esc(period_str)}</div>
             <div class="stats">
-                {len(all_rows)} photographies sélectionnées &nbsp;·&nbsp; {len(chapters)} chapitres &nbsp;·&nbsp; {page_num} pages
+                {len(all_rows)} photographies &nbsp;·&nbsp; {len(chapters)} chapitres &nbsp;·&nbsp; {page_num} pages
             </div>
         </div>
     </div>
-    """)
+    """
 
+    all_pages_html = [cover_html, toc_html, map_html] + body_pages + [closing_html]
     html_doc = f"""<!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -1124,7 +1237,7 @@ def _build_html(
     <style>{css}</style>
 </head>
 <body>
-    {''.join(pages_html)}
+    {''.join(all_pages_html)}
 </body>
 </html>"""
     return html_doc, page_num
@@ -1142,8 +1255,9 @@ def build_country_pdf_pro(
     polarsteps_trace: list[tuple[float, float]] | None = None,
     highlights: list[dict[str, Any]] | None = None,
     offline_map: bool = False,
+    target_count: int | None = None,
 ) -> int:
-    """Construit le Livre Photo PDF Édition Pro Dark Luxury (HTML/CSS → WeasyPrint) et renvoie le nombre de pages."""
+    """Construit le Livre Photo PDF Collector (OpenCV audit HD + Gemini Pro storyboard + WeasyPrint)."""
     try:
         from weasyprint import HTML
     except ImportError:
@@ -1155,12 +1269,60 @@ def build_country_pdf_pro(
         return 0
     step_descriptions = step_descriptions or {}
 
-    chapters = _build_clean_chapters(rows, highlights=highlights, min_chapter_photos=4)
+    # Dates des étapes Polarsteps pour ancrer chronologiquement les photos sans EXIF
+    step_dates: dict[str, str] = {}
+    for st in (polarsteps_steps or []):
+        sname = (st.get("name") or "").strip().casefold()
+        sdate = (st.get("start_date") or "").strip()
+        if sname and sdate and sname not in step_dates:
+            step_dates[sname] = sdate
 
+    # 1. Audit qualité HD OpenCV en parallèle (netteté locale + visages + focus)
+    audits: dict[int, PhotoAudit] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {int(r["fileid"]): pool.submit(audit_photo_file, img_map[int(r["fileid"])]) for r in rows}
+        for fid, fut in futs.items():
+            au = fut.result()
+            if au is not None:
+                audits[fid] = au
+
+    # Écarter impitoyablement les photos floues détectées par OpenCV (sauf ★ Favoris explicites)
+    sharp_rows: list[dict[str, Any]] = []
+    blur_rejected = 0
+    for r in rows:
+        fid = int(r["fileid"])
+        au = audits.get(fid)
+        if au is not None and au.is_blurry and not r.get("is_favorite"):
+            blur_rejected += 1
+            continue
+        sharp_rows.append(r)
+
+    if len(sharp_rows) >= max(8, len(rows) // 2):
+        rows = sharp_rows
+        if blur_rejected:
+            log.info("Audit HD OpenCV (%s) : %d photo(s) floue(s)/hors-focus écartée(s)", country_name, blur_rejected)
+
+    # Si on avait sur-échantillonné pour compenser les flous, ramener proprement à target_count (en gardant Favoris & Moments Clés)
+    if target_count and len(rows) > target_count:
+        protected = [r for r in rows if r.get("is_favorite") or match_highlight(r, highlights) is not None]
+        others = [r for r in rows if not (r.get("is_favorite") or match_highlight(r, highlights) is not None)]
+        others.sort(
+            key=lambda r: (
+                audits[int(r["fileid"])].hd_quality if int(r["fileid"]) in audits else 60.0,
+                float(r.get("ai_score") or r.get("quality_score") or 50.0),
+            ),
+            reverse=True,
+        )
+        keep_others = max(0, target_count - len(protected))
+        rows = protected + others[:keep_others]
+
+    # 2. Regroupement chronologique strict en chapitres propres
+    chapters = _build_clean_chapters(rows, highlights=highlights, step_dates=step_dates, min_chapter_photos=5)
     period_str = _format_period_fr(
         [r.get("taken_at") or "" for r in rows if r.get("taken_source") in ("exif", "filename")]
     )
 
+    # 3. Carte Satellite HD
     map_data_uri = None
     stops: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="map_hd_pro_") as mtmp:
@@ -1175,30 +1337,37 @@ def build_country_pdf_pro(
         if map_png.exists():
             map_data_uri = _png_to_data_uri(map_png)
 
+    # 4. Préparer les images (EXIF transpose + micro-développement Tirage Galerie)
     img_uris: dict[int, str] = {}
     img_dims: dict[int, tuple[int, int]] = {}
-    for fid, p in img_map.items():
-        asset = _prepare_image_asset(p)
-        if asset is not None:
-            uri, w, h = asset
-            img_uris[fid] = uri
-            img_dims[fid] = (w, h)
+    needed_fids = {int(r["fileid"]) for _, items in chapters for r in items}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {fid: pool.submit(prepare_gallery_image_asset, img_map[fid]) for fid in needed_fids if fid in img_map}
+        for fid, fut in futs.items():
+            asset = fut.result()
+            if asset is not None:
+                uri, w, h = asset
+                img_uris[fid] = uri
+                img_dims[fid] = (w, h)
 
-    # Storyboard, mise en page & rédaction éditoriale conçus par Gemini Pro (gracieux si pas de clé)
+    # 5. Storyboard chronologique & textes éditoriaux conçus par Gemini Pro
     chapter_plans = plan_chapter_layouts_gemini(
         country_name=country_name,
         chapters=chapters,
         img_map=img_map,
         img_dims=img_dims,
+        audits=audits,
         step_descriptions=step_descriptions,
     )
 
+    # 6. Rendu PDF WeasyPrint
     html_doc, total_pages = _build_html(
         country_name=country_name,
         period_str=period_str,
         chapters=chapters,
         img_uris=img_uris,
         img_dims=img_dims,
+        audits=audits,
         map_data_uri=map_data_uri,
         stops=stops,
         chapter_plans=chapter_plans,
@@ -1212,7 +1381,7 @@ def build_books_for_countries_pro(
     db: StateDB,
     pc: PCloudClient,
     pcloud_host: str,
-    target_per_country: int = 180,
+    target_per_country: int = 220,
     only_country: str | None = None,
     geo: GeoEngine | None = None,
     image_fetcher: Any | None = None,
@@ -1220,7 +1389,7 @@ def build_books_for_countries_pro(
     highlights: list[dict[str, Any]] | None = None,
     work_dir: str = "/_Tri_Polarsteps_Bot/_bot",
 ) -> list[dict[str, Any]]:
-    """Génère le dossier Best-of + le Livre Photo PDF Pro pour chaque pays."""
+    """Génère le dossier Best-of + le Livre Photo PDF Collector pour chaque pays."""
     geo = geo or get_geo_engine()
     publink_code = db.get_meta("pcloud_publink_code")
     if not publink_code and image_fetcher is None:
@@ -1235,11 +1404,15 @@ def build_books_for_countries_pro(
     all_steps = [dict(st) for st in db.get_steps()]
     all_trace = [(float(t["lat"]), float(t["lon"])) for t in db.get_trace()]
     step_descriptions: dict[str, str] = {}
+    step_dates: dict[str, str] = {}
     for st in all_steps:
         desc = (st.get("description") or "").strip()
         name = (st.get("name") or "").strip().casefold()
+        sdate = (st.get("start_date") or "").strip()
         if name and desc and len(desc) > len(step_descriptions.get(name, "")):
             step_descriptions[name] = desc
+        if name and sdate and name not in step_dates:
+            step_dates[name] = sdate
 
     all_copied = [dict(r) for r in db.copied_photos()]
     wanted_norm = normalize_text(only_country) if (only_country and only_country.strip()) else ""
@@ -1264,15 +1437,18 @@ def build_books_for_countries_pro(
     for cname, crows in sorted(by_country.items(), key=lambda x: -len(x[1])):
         safe_country = _ascii_slug(cname, "Pays")
         country_code = crows[0].get("country_code")
+        # Sur-échantillonner +20% avant l'audit anti-flou HD OpenCV pour atteindre pleinement target_per_country
+        oversample_target = min(len(crows), int(round(target_per_country * 1.20))) if len(crows) > target_per_country else target_per_country
         selected = curate_country_photos_ai(
             crows,
-            target_count=target_per_country,
+            target_count=oversample_target,
             pcloud_host=pcloud_host,
             publink_code=publink_code if image_fetcher is None else None,
             highlights=active_highlights,
             favorite_names=favorite_names,
+            step_dates=step_dates,
         )
-        log.info("Livre Photo Pro %s : %d photo(s) sélectionnée(s) sur %d", cname, len(selected), len(crows))
+        log.info("Livre Photo Pro %s : %d photo(s) présélectionnée(s) sur %d (cible finale %d)", cname, len(selected), len(crows), target_per_country)
 
         with tempfile.TemporaryDirectory(prefix="book_imgs_pro_") as tmp:
             if image_fetcher is not None:
@@ -1286,7 +1462,7 @@ def build_books_for_countries_pro(
             existing_names = {e.name for e in pc.walk_files(real_bestof_dir)}
 
             copied_bestof = 0
-            for idx, r in enumerate(selected, start=1):
+            for idx, r in enumerate(selected[:target_per_country], start=1):
                 date_part = (r.get("taken_at") or "sans-date")[:10] if r.get("taken_source") in ("exif", "filename") else "sans-date"
                 place_part = _ascii_slug(r.get("step_name") or r.get("city_name") or safe_country, safe_country)[:28]
                 ext = Path(r.get("dest_name") or r.get("name") or "photo.jpg").suffix.lower() or ".jpg"
@@ -1316,6 +1492,7 @@ def build_books_for_countries_pro(
                 polarsteps_trace=all_trace,
                 highlights=active_highlights,
                 offline_map=offline_map,
+                target_count=target_per_country,
             )
 
             if output_pdf.exists():
@@ -1333,7 +1510,7 @@ def build_books_for_countries_pro(
 
             results.append({
                 "country": cname,
-                "selected": len(selected),
+                "selected": min(len(selected), target_per_country),
                 "total_in_country": len(crows),
                 "pdf_pages": pages,
                 "pdf_size_mb": pdf_size_mb,
@@ -1344,7 +1521,6 @@ def build_books_for_countries_pro(
 
 
 def _load_pcloud_favorites(pc: PCloudClient, work_dir: str) -> set[str]:
-    """Lit les ★ Favoris exportés depuis la page web."""
     import csv
     raw = pc.download_bytes(work_dir, "selection-album-photo.csv")
     if not raw:
@@ -1365,7 +1541,6 @@ def _load_pcloud_favorites(pc: PCloudClient, work_dir: str) -> set[str]:
 
 
 def _load_pcloud_highlights(pc: PCloudClient, work_dir: str, cfg_highlights: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Fusionne les moments clés de config.yaml avec un éventuel moments_cles.yaml sur pCloud."""
     import yaml
     merged = list(cfg_highlights or [])
     raw = pc.download_bytes(work_dir, "moments_cles.yaml")

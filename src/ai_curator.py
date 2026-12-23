@@ -311,6 +311,18 @@ def _call_gemini_json(session: requests.Session, api_key: str, prompt: str, jpeg
     return None
 
 
+def _chrono_key(row: dict[str, Any], step_dates: dict[str, str] | None = None) -> tuple[str, str, int]:
+    """Clé de tri chronologique stricte (date EXIF/nom de fichier -> date étape Polarsteps -> fin)."""
+    taken = row.get("taken_at") or ""
+    if len(taken) >= 10 and row.get("taken_source") in ("exif", "filename"):
+        return (taken[:19], str(row.get("name") or ""), int(row["fileid"]))
+    if step_dates:
+        st = (row.get("step_name") or row.get("city_name") or "").strip().casefold()
+        if st and st in step_dates:
+            return (step_dates[st][:19], str(row.get("name") or ""), int(row["fileid"]))
+    return ("9999-99-99T99:99:99", str(row.get("name") or ""), int(row["fileid"]))
+
+
 def _refine_with_gemini_art_director(
     candidates: list[dict[str, Any]],
     thumb_map: dict[int, Path],
@@ -319,13 +331,14 @@ def _refine_with_gemini_art_director(
     highlights: list[dict[str, Any]] | None = None,
     favorite_ids: set[int] | None = None,
     img_vecs: dict[int, np.ndarray] | None = None,
+    step_dates: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Gemini Pro sélectionne les photos comme un vrai directeur artistique humain (avec quota Moments Clés garanti)."""
+    """Gemini Pro sélectionne les photos sur planches HD 3x3 (420px) comme un directeur artistique humain."""
     favorite_ids = favorite_ids or set()
     img_vecs = img_vecs or {}
     valid = [r for r in candidates if int(r["fileid"]) in thumb_map]
     if len(valid) <= target_count:
-        return valid
+        return sorted(valid, key=lambda r: _chrono_key(r, step_dates))
 
     # 1. Séparer : Favoris (toujours gardés), Moments Clés (budget dédié garanti), et reste du voyage
     pinned_favs = [dict(r) for r in valid if int(r["fileid"]) in favorite_ids]
@@ -338,7 +351,7 @@ def _refine_with_gemini_art_director(
         hl = match_highlight(r, highlights)
         if hl is not None:
             title = str(hl.get("title") or hl.get("date") or "Moment clé")
-            min_q = int(hl.get("min_photos") or 18)
+            min_q = int(hl.get("min_photos") or 24)
             cur_min, cur_list = hl_by_title.get(title, (min_q, []))
             cur_list.append(dict(r))
             hl_by_title[title] = (max(cur_min, min_q), cur_list)
@@ -349,32 +362,31 @@ def _refine_with_gemini_art_director(
     hl_chosen: list[dict[str, Any]] = []
     hl_ids: set[int] = set()
 
-    # 2. Planche(s) dédiée(s) pour chaque Moment Clé (ex: Anniversaire de Célian) -> JAMAIS en concurrence avec les paysages !
+    # 2. Planches dédiées 3x3 HD pour chaque Moment Clé (ex: Anniversaire de Célian)
     for hl_title, (min_q, hl_items) in hl_by_title.items():
-        hl_items.sort(key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
-        # Déduplication très douce (12s) pour éliminer uniquement les rafales identiques
+        hl_items.sort(key=lambda r: _chrono_key(r, step_dates))
         soft_dedup: list[dict[str, Any]] = []
         for rec in sorted(hl_items, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True):
-            if _is_near_duplicate(rec, soft_dedup, img_vecs, max_cosine=0.88, max_phash_dist=7, burst_seconds=12.0):
+            if _is_near_duplicate(rec, soft_dedup, img_vecs, max_cosine=0.88, max_phash_dist=7, burst_seconds=10.0):
                 continue
             soft_dedup.append(rec)
-        soft_dedup.sort(key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
+        soft_dedup.sort(key=lambda r: _chrono_key(r, step_dates))
 
         if len(soft_dedup) <= min_q:
             selected_hl = soft_dedup
         else:
             selected_hl = []
-            n_sh = math.ceil(len(soft_dedup) / 16)
-            per_sh = max(4, int(math.ceil(min_q / max(1, n_sh))))
-            for start in range(0, len(soft_dedup), 16):
-                batch = soft_dedup[start: start + 16]
-                sheet_jpg = _build_contact_sheet([thumb_map[int(r["fileid"])] for r in batch], cols=4, rows=4)
+            n_sh = math.ceil(len(soft_dedup) / 9)
+            per_sh = max(3, int(math.ceil(min_q / max(1, n_sh))))
+            for start in range(0, len(soft_dedup), 9):
+                batch = soft_dedup[start: start + 9]
+                sheet_jpg = _build_contact_sheet([thumb_map[int(r["fileid"])] for r in batch], cols=3, rows=3, cell=420)
                 prompt = (
                     f"Tu es directeur artistique d'un livre photo de famille haut de gamme. "
-                    f"Cette planche de {len(batch)} photos est DÉDIÉE à un événement très cher : « {hl_title} ». "
-                    f"Choisis les {min(len(batch), per_sh)} meilleures photos : privilégie les visages, les sourires, "
+                    f"Cette planche HD de {len(batch)} photos est DÉDIÉE à : « {hl_title} ». "
+                    f"Choisis les {min(len(batch), per_sh)} meilleures photos : privilégie les visages NETS, les sourires, "
                     f"l'enfant, le gâteau, les bougies, les câlins, les cadeaux et l'ambiance de fête. "
-                    f"Écarte uniquement les photos ratées/floues ou les vrais doublons quasi-identiques. "
+                    f"REJETTE impitoyablement toute photo floue, bougée, yeux fermés ou doublon quasi-identique. "
                     f"Réponds UNIQUEMENT en JSON strict : {{\"keep\": [1, 2, 5], \"hero\": 2}}"
                 )
                 try:
@@ -390,7 +402,6 @@ def _refine_with_gemini_art_director(
                     log.warning("Planche Moment Clé Gemini ignorée (%s), repli CLIP", exc)
                     selected_hl.extend(sorted(batch, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True)[:per_sh])
 
-            # Garantir d'atteindre min_q si disponible
             if len(selected_hl) < min(min_q, len(soft_dedup)):
                 already = {int(r["fileid"]) for r in selected_hl}
                 for r in sorted(soft_dedup, key=lambda x: float(x.get("ai_score") or 0.0), reverse=True):
@@ -405,31 +416,32 @@ def _refine_with_gemini_art_director(
             hl_ids.add(int(r["fileid"]))
         log.info("★ Moment Clé « %s » : %d photo(s) garantie(s) sur %d", hl_title, len(selected_hl), len(hl_items))
 
-    # 3. Jugement Gemini Pro sur les autres photos du pays
+    # 3. Jugement Gemini Pro sur planches HD 3x3 (420px) pour les autres photos du pays
     remaining_target = max(0, target_count - len(pinned_favs) - len(hl_chosen))
     shortlist = sorted(
         normal_rows,
         key=lambda r: float(r.get("ai_score") or 0.0),
         reverse=True,
-    )[: min(len(normal_rows), max(1, int(remaining_target * 2.2)))]
-    shortlist.sort(key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
+    )[: min(len(normal_rows), max(1, int(remaining_target * 2.0)))]
+    shortlist.sort(key=lambda r: _chrono_key(r, step_dates))
 
-    n_sheets = math.ceil(len(shortlist) / 16)
-    per_sheet_max = max(3, min(10, int(math.ceil(remaining_target / max(1, n_sheets)))))
+    n_sheets = math.ceil(len(shortlist) / 9)
+    per_sheet_max = max(2, min(7, int(math.ceil(remaining_target * 1.15 / max(1, n_sheets)))))
 
     normal_chosen: list[dict[str, Any]] = []
-    for start in range(0, len(shortlist), 16):
-        batch = shortlist[start: start + 16]
-        sheet_jpg = _build_contact_sheet([thumb_map[int(r["fileid"])] for r in batch], cols=4, rows=4)
+    for start in range(0, len(shortlist), 9):
+        batch = shortlist[start: start + 9]
+        sheet_jpg = _build_contact_sheet([thumb_map[int(r["fileid"])] for r in batch], cols=3, rows=3, cell=420)
         prompt = (
-            f"Tu es directeur artistique d'un beau livre photo de voyage (style National Geographic / Taschen). "
-            f"Voici une planche-contact de {len(batch)} photos numérotées de 1 à {len(batch)}. "
-            f"Choisis UNIQUEMENT les {per_sheet_max} meilleures photos maximum (tu peux en choisir MOINS si les autres sont banales). "
-            f"RÈGLES STRICTES :\n"
-            f"1. ZÉRO DOUBLON : si 2 photos montrent la même scène, le même selfie ou les mêmes personnes au même endroit, garde UNIQUEMENT la meilleure des deux !\n"
-            f"2. PRIVILÉGIE : les beaux portraits/sourires/famille, les paysages spectaculaires, la belle lumière, les temples, l'architecture, la faune.\n"
-            f"3. ÉCARTE IMPITOYABLEMENT : ciel vide sans sujet, muret/escalier/buissons/herbes sans intérêt, photo mal cadrée, panneau, sol, chambre d'hôtel, foule de dos, plat ordinaire.\n"
-            f"Réponds UNIQUEMENT en JSON strict : {{\"keep\": [1, 4, 9], \"hero\": 4}}"
+            f"Tu es directeur artistique d'un livre photo de voyage haut de gamme (Taschen / National Geographic). "
+            f"Voici une planche-contact HD de {len(batch)} photos numérotées de 1 à {len(batch)}. "
+            f"Choisis au maximum les {per_sheet_max} meilleures photos.\n"
+            f"CRITÈRES EXIGEANTS :\n"
+            f"1. NETTETÉ ABSOLUE : rejette toute photo floue, bougée, hors-focus ou au visage flou.\n"
+            f"2. ZÉRO DOUBLON : si 2 photos montrent la même scène ou les mêmes personnes au même endroit, garde UNIQUEMENT la plus nette et la plus expressive.\n"
+            f"3. ÉMOTION & BEAUTÉ : privilégie les visages souriants (yeux ouverts), les beaux moments en famille, les paysages spectaculaires, la belle lumière, les temples et la faune.\n"
+            f"4. ÉCARTE : ciel vide, muret/buisson/escalier banal, panneau, sol, chambre d'hôtel, foule de dos, plat ordinaire.\n"
+            f"Réponds UNIQUEMENT en JSON strict : {{\"keep\": [1, 4, 7], \"hero\": 4}}"
         )
         try:
             parsed = _call_gemini_json(session, api_key, prompt, sheet_jpg) or {}
@@ -446,13 +458,26 @@ def _refine_with_gemini_art_director(
             fallback = sorted(batch, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True)[:per_sheet_max]
             normal_chosen.extend(fallback)
 
-    # Passe finale anti-doublons stricte sur les photos normales (sans toucher aux Favoris ni aux Moments Clés)
+    # Passe finale anti-doublons stricte sur les photos normales
     ranked_normal = sorted(normal_chosen, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True)
     deduped_normal: list[dict[str, Any]] = []
     for rec in ranked_normal:
         if _is_near_duplicate(rec, deduped_normal, img_vecs, max_cosine=0.79, max_phash_dist=10, burst_seconds=45.0):
             continue
         deduped_normal.append(rec)
+
+    # Compléter si Gemini a été trop restrictif en dessous de 85% de remaining_target
+    if len(deduped_normal) < int(remaining_target * 0.85):
+        seen_ids = {int(r["fileid"]) for r in deduped_normal}
+        for rec in sorted(shortlist, key=lambda r: float(r.get("ai_score") or 0.0), reverse=True):
+            if len(deduped_normal) >= remaining_target:
+                break
+            if int(rec["fileid"]) in seen_ids:
+                continue
+            if _is_near_duplicate(rec, deduped_normal, img_vecs, max_cosine=0.78, max_phash_dist=10, burst_seconds=45.0):
+                continue
+            deduped_normal.append(dict(rec))
+            seen_ids.add(int(rec["fileid"]))
 
     final_rows = list(pinned_favs) + list(hl_chosen) + deduped_normal[:remaining_target]
     log.info(
@@ -462,7 +487,7 @@ def _refine_with_gemini_art_director(
         len(hl_chosen),
         len(pinned_favs),
     )
-    final_rows.sort(key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
+    final_rows.sort(key=lambda r: _chrono_key(r, step_dates))
     return final_rows
 
 
@@ -523,14 +548,16 @@ def plan_chapter_layouts_gemini(
     chapters: list[tuple[str, list[dict[str, Any]]]],
     img_map: dict[int, Path],
     img_dims: dict[int, tuple[int, int]],
+    audits: dict[int, Any] | None = None,
     step_descriptions: dict[str, str] | None = None,
     api_key: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Gemini Pro conçoit à la fois l'éditorial ET la mise en page complète (storyboard) de chaque chapitre."""
+    """Gemini Pro conçoit l'éditorial riche ET le storyboard chronologique haute couture de chaque chapitre."""
     key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not key:
         return {}
 
+    audits = audits or {}
     step_descriptions = step_descriptions or {}
     session = requests.Session()
     plans: dict[str, dict[str, Any]] = {}
@@ -539,65 +566,79 @@ def plan_chapter_layouts_gemini(
         if len(ch_rows) < 3:
             continue
 
-        # On travaille sur des blocs de 16 photos max par planche-contact HD pour que Gemini Pro voie chaque photo nettement
         all_pages: list[dict[str, Any]] = []
         hero_fid: int | None = None
         subtitle = ""
         intro = ""
-        hero_caption = ""
 
         place_key = (ch_rows[0].get("step_name") or ch_rows[0].get("city_name") or "").strip().casefold()
         polar_note = step_descriptions.get(place_key, "")
 
-        for block_idx, start in enumerate(range(0, len(ch_rows), 16)):
-            batch = ch_rows[start: start + 16]
+        # Blocs de 12 photos max sur planche 4x3 en haute définition (360px/case)
+        for block_idx, start in enumerate(range(0, len(ch_rows), 12)):
+            batch = ch_rows[start: start + 12]
             paths = [img_map[int(r["fileid"])] for r in batch if int(r["fileid"]) in img_map]
             if not paths:
                 continue
             cols = 4 if len(batch) > 9 else 3
             rows_grid = math.ceil(len(batch) / cols)
-            sheet = _build_contact_sheet(paths, cols=cols, rows=rows_grid, cell=300)
+            sheet = _build_contact_sheet(paths, cols=cols, rows=rows_grid, cell=360)
 
-            orient_lines = []
+            meta_lines = []
             for idx_b, r in enumerate(batch, start=1):
-                w, h = img_dims.get(int(r["fileid"]), (r.get("width") or 4, r.get("height") or 3))
+                fid = int(r["fileid"])
+                w, h = img_dims.get(fid, (r.get("width") or 4, r.get("height") or 3))
                 ori = "portrait" if h > w * 1.05 else "paysage"
-                fav = " [FAVORI]" if r.get("is_favorite") else ""
-                orient_lines.append(f"{idx_b}:{ori}{fav}")
-            orient_str = ", ".join(orient_lines)
+                dt = (r.get("taken_at") or "")[5:16].replace("T", " ") if r.get("taken_source") in ("exif", "filename") else ""
+                au = audits.get(fid)
+                tags = [ori]
+                if dt:
+                    tags.append(dt)
+                if au is not None:
+                    if au.face_count > 0:
+                        tags.append(f"{au.face_count}visage(s)")
+                    if au.hero_eligible:
+                        tags.append("HERO_OK")
+                    elif au.is_blurry:
+                        tags.append("DOUX")
+                if r.get("is_favorite"):
+                    tags.append("FAVORI")
+                meta_lines.append(f"{idx_b}({', '.join(tags)})")
+            meta_str = " | ".join(meta_lines)
 
             is_first_block = (block_idx == 0)
             editorial_ask = (
-                "- subtitle : un sous-titre évocateur de 4 à 8 mots\n"
-                "- intro : un chapeau de 2 phrases chaleureuses et sobres (max 220 caractères)\n"
-                "- hero : le numéro (1..N) de la plus belle photo PAYSAGE pour l'ouverture de chapitre\n"
-                "- hero_caption : une courte légende poétique (4 à 9 mots) pour la photo hero\n"
+                "- subtitle : un sous-titre évocateur de 4 à 8 mots en français\n"
+                "- intro : un beau texte éditorial d'ouverture de chapitre de 3 phrases chaleureuses, littéraires et authentiques en français (max 320 caractères), ancré dans ce que l'on voit sur les photos\n"
+                "- hero : le numéro (1..N) de LA plus spectaculaire photo PAYSAGE marquée HERO_OK pour l'ouverture de chapitre (JAMAIS une photo sans HERO_OK)\n"
                 if is_first_block
                 else ""
             )
 
             prompt = (
-                f"Tu es le directeur artistique en chef d'un livre photo de luxe (style Taschen / National Geographic Collector). "
+                f"Tu es le directeur artistique d'un livre photo de luxe (Taschen / Leica / National Geographic). "
                 f"Pays : {country_name}. Chapitre : « {ch_title} ». "
-                + (f"Note du voyageur : « {polar_note[:260]} ». " if (polar_note and is_first_block) else "")
-                + f"Voici {len(batch)} photos numérotées de 1 à {len(batch)} ({orient_str}).\n"
+                + (f"Carnet du voyageur : « {polar_note[:300]} ». " if (polar_note and is_first_block) else "")
+                + f"Photos dans l'ordre chronologique : {meta_str}.\n"
                 + editorial_ask
-                + "Compose la MISE EN PAGE page par page (`pages`) pour les photos restantes (sans répéter la photo hero ni aucun doublon) :\n"
+                + "Compose le storyboard de MISE EN PAGE (`pages`) en incluant TOUTES les photos nettes (sans répéter la hero) :\n"
+                "- RESPECTE LA CHRONOLOGIE : garde l'ordre naturel du déroulement des moments du chapitre.\n"
                 "- Layouts autorisés :\n"
-                "  * \"full_bleed\" : 1 photo paysage exceptionnelle ou [FAVORI] (plein bord)\n"
-                "  * \"diptyque\" : 2 photos qui se répondent (idéal pour 2 portraits ou 2 paysages liés)\n"
-                "  * \"triptyque_left\" : 3 photos (la 1ère grande à gauche — idéal portrait — + 2 paysages empilés à droite)\n"
-                "  * \"triptyque_right\" : 3 photos (la 1ère grande à droite + 2 paysages empilés à gauche)\n"
+                "  * \"full_bleed\" : 1 photo PAYSAGE exceptionnelle marquée HERO_OK ou FAVORI (plein bord 100%)\n"
+                "  * \"cinema_wide\" : 1 photo forte centrée avec larges marges noires galerie (HERO_OK)\n"
+                "  * \"diptyque\" : 2 photos qui se répondent (2 portraits ou 2 paysages d'un même moment)\n"
+                "  * \"triptyque_left\" : 3 photos (1ère grande à gauche — idéal portrait — + 2 paysages empilés à droite)\n"
+                "  * \"triptyque_right\" : 3 photos (1ère grande à droite — idéal portrait — + 2 paysages empilés à gauche)\n"
+                "  * \"mosaic_3_top\" : 3 photos (1ère grande panoramique PAYSAGE en haut + 2 photos en bas)\n"
                 "  * \"quad\" : 4 photos paysages d'une même ambiance/séquence\n"
-                "- Regroupe les photos par histoire, moment et harmonie de couleurs.\n"
-                "- Pour chaque page, écris une courte légende éditoriale en français (`caption`, max 85 caractères).\n"
-                "- Écarte les photos redondantes ou sans intérêt si besoin, mais garde au moins 75% des photos.\n"
+                "- Ne mets JAMAIS en full_bleed ou cinema_wide une photo floue ou sans HERO_OK.\n"
+                "- Alterne les rythmes (évite 2 fois le même layout à la suite).\n"
                 "Réponds UNIQUEMENT en JSON strict : "
                 + (
-                    "{\"subtitle\": \"...\", \"intro\": \"...\", \"hero\": 1, \"hero_caption\": \"...\", "
-                    "\"pages\": [{\"layout\": \"diptyque\", \"photos\": [2, 3], \"caption\": \"...\"}]}"
+                    "{\"subtitle\": \"...\", \"intro\": \"...\", \"hero\": 1, "
+                    "\"pages\": [{\"layout\": \"diptyque\", \"photos\": [2, 3]}, {\"layout\": \"triptyque_left\", \"photos\": [4, 5, 6]}]}"
                     if is_first_block
-                    else "{\"pages\": [{\"layout\": \"diptyque\", \"photos\": [1, 2], \"caption\": \"...\"}]}"
+                    else "{\"pages\": [{\"layout\": \"mosaic_3_top\", \"photos\": [1, 2, 3]}]}"
                 )
             )
             try:
@@ -605,18 +646,22 @@ def plan_chapter_layouts_gemini(
                 if not res:
                     continue
                 if is_first_block:
-                    subtitle = str(res.get("subtitle") or "").strip()[:90]
-                    intro = str(res.get("intro") or "").strip()[:260]
-                    hero_caption = str(res.get("hero_caption") or "").strip()[:90]
+                    subtitle = str(res.get("subtitle") or "").strip()[:95]
+                    intro = str(res.get("intro") or "").strip()[:360]
                     h_num = res.get("hero")
                     if isinstance(h_num, int) and 1 <= h_num <= len(batch):
-                        hero_fid = int(batch[h_num - 1]["fileid"])
+                        cand_fid = int(batch[h_num - 1]["fileid"])
+                        cand_au = audits.get(cand_fid)
+                        # Sécurité anti-flou : n'accepter le hero IA que s'il est vraiment net !
+                        if cand_au is None or cand_au.hero_eligible:
+                            hero_fid = cand_fid
 
+                allowed = ("full_bleed", "cinema_wide", "diptyque", "triptyque_left", "triptyque_right", "mosaic_3_top", "quad")
                 for pg in (res.get("pages") or []):
                     if not isinstance(pg, dict):
                         continue
                     layout = str(pg.get("layout") or "").strip()
-                    if layout not in ("full_bleed", "diptyque", "triptyque_left", "triptyque_right", "quad"):
+                    if layout not in allowed:
                         continue
                     fids = []
                     for num in (pg.get("photos") or []):
@@ -625,11 +670,7 @@ def plan_chapter_layouts_gemini(
                             if fid != hero_fid and fid not in fids:
                                 fids.append(fid)
                     if fids:
-                        all_pages.append({
-                            "layout": layout,
-                            "fileids": fids,
-                            "caption": str(pg.get("caption") or "").strip()[:110],
-                        })
+                        all_pages.append({"layout": layout, "fileids": fids})
             except Exception as exc:
                 log.warning("Storyboard Gemini Pro ignoré pour %s (bloc %d) : %s", ch_title, block_idx + 1, exc)
 
@@ -638,7 +679,6 @@ def plan_chapter_layouts_gemini(
                 "subtitle": subtitle,
                 "intro": intro,
                 "hero_fileid": hero_fid,
-                "hero_caption": hero_caption,
                 "pages": all_pages,
             }
 
@@ -649,21 +689,22 @@ def plan_chapter_layouts_gemini(
 
 def curate_country_photos_ai(
     country_rows: list[dict[str, Any]],
-    target_count: int = 180,
+    target_count: int = 220,
     pcloud_host: str = "https://eapi.pcloud.com",
     publink_code: str | None = None,
-    max_candidates_for_clip: int = 1600,
+    max_candidates_for_clip: int = 1800,
     max_cosine_in_chapter: float = 0.78,
     highlights: list[dict[str, Any]] | None = None,
     favorite_names: set[str] | None = None,
+    step_dates: dict[str, str] | None = None,
     image_embedder: Callable[[list[Path]], np.ndarray] | None = None,
     text_embedder: Callable[[list[str]], np.ndarray] | None = None,
     thumb_fetcher: Callable[[list[dict[str, Any]], Path], dict[int, Path]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Sélectionne les meilleures photos d'un pays (Moments Clés + Favoris + CLIP strict + Gemini)."""
+    """Sélectionne les meilleures photos d'un pays (Moments Clés + Favoris + Netteté + CLIP strict + Gemini Pro)."""
     eligible = [r for r in country_rows if r.get("kept") == 1 and r.get("dest_fileid")]
     if len(eligible) <= target_count:
-        return sorted(eligible, key=lambda r: (r.get("taken_at") or "9999", int(r["fileid"])))
+        return sorted(eligible, key=lambda r: _chrono_key(r, step_dates))
 
     fav_names_low = {n.strip().casefold() for n in (favorite_names or set()) if n.strip()}
     favorite_ids: set[int] = set()
@@ -676,6 +717,18 @@ def curate_country_photos_ai(
         }
         if cand_names & fav_names_low:
             favorite_ids.add(int(r["fileid"]))
+
+    # Pré-filtre anti-flou SQLite : écarter d'office les photos très molles (hors favoris / moments clés)
+    sharp_eligible = []
+    for r in eligible:
+        fid = int(r["fileid"])
+        is_prot = (fid in favorite_ids) or (match_highlight(r, highlights) is not None)
+        sh = r.get("sharpness")
+        if not is_prot and sh is not None and 0.0 < float(sh) < 48.0:
+            continue
+        sharp_eligible.append(r)
+    if len(sharp_eligible) >= max(target_count, 30):
+        eligible = sharp_eligible
 
     # 1. Pré-sélection chronologique équitable (+ TOUS les favoris et TOUTES les photos des moments clés !)
     by_ch: dict[str, list[dict[str, Any]]] = {}
@@ -762,9 +815,9 @@ def curate_country_photos_ai(
                         return _refine_with_gemini_art_director(
                             selected_mmr, tmap, target_count, gemini_key,
                             highlights=highlights, favorite_ids=favorite_ids,
-                            img_vecs=img_vecs,
+                            img_vecs=img_vecs, step_dates=step_dates,
                         )
-                    return selected_mmr[:target_count]
+                    return sorted(selected_mmr[:target_count], key=lambda r: _chrono_key(r, step_dates))
         except ImportError:
             log.info("fastembed indisponible : repli sur le score technique")
         except Exception as exc:

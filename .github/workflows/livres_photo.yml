@@ -10,9 +10,9 @@ on:
         required: false
         default: ""
       photos_per_country:
-        description: "Nombre max de photos Best-of par pays (~80 pages pour 180 photos)"
+        description: "Nombre max de photos Best-of par pays (ex: 220 pour un grand beau livre ~95 pages)"
         required: false
-        default: "180"
+        default: "220"
 
 jobs:
   livres:
