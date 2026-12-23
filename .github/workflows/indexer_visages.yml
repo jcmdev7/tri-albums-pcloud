@@ -1,0 +1,65 @@
+name: indexer-visages-ia
+
+# Indexe automatiquement les visages sur vos photos avec InsightFace (ArcFace ONNX)
+# et met à jour le coffre chiffré (docs/vault.enc.json) pour la recherche par personne sur le Dashboard.
+# Incrémental : ne re-scanne jamais une photo déjà analysée.
+on:
+  workflow_dispatch:
+    inputs:
+      country:
+        description: "Un pays précis (ex: Indonésie) ou laisser vide pour TOUS les pays"
+        required: false
+        default: ""
+      max_photos:
+        description: "Nombre max de photos à analyser sur ce run (0 = toutes, ex: 3000 pour un 1er test rapide)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: indexer-visages-ia
+  cancel-in-progress: false
+
+jobs:
+  visages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Installer les dépendances & InsightFace (ArcFace ONNX)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install "onnxruntime>=1.17.0" "insightface>=0.7.3"
+
+      - name: Indexer les visages par IA et publier dans le Dashboard
+        env:
+          PCLOUD_TOKEN: ${{ secrets.PCLOUD_TOKEN }}
+          PCLOUD_HOST: ${{ vars.PCLOUD_HOST }}
+          WEB_PASSWORD: ${{ secrets.WEB_PASSWORD }}
+          CONFIG_PATH: config.yaml
+          DOCS_DIR: docs
+          DASHBOARD_DIR: dashboard
+        run: |
+          set -euo pipefail
+          git config user.name "robot-albums"
+          git config user.email "robot-albums@users.noreply.github.com"
+
+          python -m src.cli index-faces \
+            --country "${{ github.event.inputs.country }}" \
+            --max-photos "${{ github.event.inputs.max_photos }}"
+
+          git add -f docs/vault.enc.json dashboard/vault.enc.json docs/status.json dashboard/data.json 2>/dev/null || true
+          if ! git diff --staged --quiet; then
+            git commit -m "maj index visages IA dans le dashboard [skip ci]"
+            git pull --rebase --autostash || true
+            git push
+          fi

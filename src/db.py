@@ -7,8 +7,10 @@ chargée et sauvegardée de façon atomique via `sqlite3.Connection.backup`.
 from __future__ import annotations
 
 import gzip
+import json
 import sqlite3
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +105,12 @@ CREATE TABLE IF NOT EXISTS trace (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trace_ts ON trace(ts);
+
+CREATE TABLE IF NOT EXISTS face_scans (
+    dest_fileid INTEGER PRIMARY KEY,
+    faces_json TEXT NOT NULL,
+    scanned_at TEXT NOT NULL
+);
 """
 
 
@@ -358,6 +366,32 @@ class StateDB:
 
     def get_trace(self) -> list[sqlite3.Row]:
         return list(self.conn.execute("SELECT trip_id, ts, lat, lon FROM trace ORDER BY ts").fetchall())
+
+    # ------------------------------------------------------------------ visages IA
+    def get_scanned_face_ids(self) -> set[int]:
+        rows = self.conn.execute("SELECT dest_fileid FROM face_scans").fetchall()
+        return {int(r[0]) for r in rows}
+
+    def upsert_face_scan(self, dest_fileid: int, faces: list[dict[str, Any]]) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO face_scans(dest_fileid, faces_json, scanned_at) VALUES(?, ?, ?)",
+            (
+                int(dest_fileid),
+                json.dumps(faces, ensure_ascii=False, separators=(",", ":")),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
+    def get_all_face_scans(self) -> list[tuple[int, list[dict[str, Any]]]]:
+        out: list[tuple[int, list[dict[str, Any]]]] = []
+        for r in self.conn.execute("SELECT dest_fileid, faces_json FROM face_scans ORDER BY dest_fileid"):
+            try:
+                faces = json.loads(r["faces_json"])
+                if isinstance(faces, list):
+                    out.append((int(r["dest_fileid"]), faces))
+            except ValueError:
+                continue
+        return out
 
     # ------------------------------------------------------------------ stats
     def summary_stats(self) -> dict[str, Any]:

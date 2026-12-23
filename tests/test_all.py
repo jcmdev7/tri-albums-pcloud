@@ -704,6 +704,62 @@ class TestBookBuilderPro(unittest.TestCase):
         fav_row = next(r for r in chosen if int(r["fileid"]) == 3)
         self.assertTrue(fav_row.get("is_favorite"))
 
+    def test_face_indexer_clusters_and_exports_to_vault(self):
+        from src.face_indexer import _encode_embedding, index_faces_in_db
+        from src.web_export import build_vault_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "faces.sqlite")
+            try:
+                db.set_meta("pcloud_publink_code", "PUB_FACES")
+                for i in range(1, 6):
+                    db.upsert_photo_scan({
+                        "fileid": i, "path": f"/src/P{i}.jpg", "name": f"P{i}.jpg",
+                        "size": 1000, "hash": str(100 + i), "width": 1200, "height": 900,
+                        "pcloud_created": "", "taken_at": f"2023-07-07T10:0{i}:00+00:00", "taken_source": "exif",
+                        "taken_precision": "second", "gps_lat": -8.5, "gps_lon": 115.2,
+                        "camera": "iPhone", "phash": f"{i:016x}", "sharpness": 120.0, "brightness": 120.0,
+                        "clipped_ratio": 0.01, "megapixels": 1.08, "is_screenshot": 0, "is_document": 0,
+                        "quality_score": 85.0, "tech_reject": None,
+                        "country_code": "ID", "country_name": "Indonésie", "city_name": "Ubud",
+                        "step_name": "Ubud", "trip_name": "Asie", "loc_source": "exif_gps",
+                        "loc_confidence": "high", "loc_lat": -8.5, "loc_lon": 115.2,
+                    })
+                    db.mark_kept(i, "Indonésie/2023-07", f"P{i}.jpg")
+                    db.mark_copied(i, 9000 + i, f"P{i}.jpg", str(100 + i), 1000)
+                db.commit()
+
+                # Faux détecteur : Personne A (vecteur [1,0,...]) sur photos 1,2,3 ; Personne B ([0,1,...]) sur 3,4,5
+                vec_a = np.zeros(512, dtype=np.float32); vec_a[0] = 1.0
+                vec_b = np.zeros(512, dtype=np.float32); vec_b[1] = 1.0
+
+                class FakeDetector:
+                    def detect(self, raw: bytes):
+                        fid = int(raw.decode())
+                        out = []
+                        if fid in (9001, 9002, 9003):
+                            out.append({"emb": _encode_embedding(vec_a), "score": 0.95, "area": 10000.0, "avatar": "data:image/jpeg;base64,AA=="})
+                        if fid in (9003, 9004, 9005):
+                            out.append({"emb": _encode_embedding(vec_b), "score": 0.92, "area": 9000.0, "avatar": "data:image/jpeg;base64,BB=="})
+                        return out
+
+                stats = index_faces_in_db(
+                    db=db,
+                    pcloud_host="https://eapi.pcloud.com",
+                    publink_code="PUB_FACES",
+                    detector=FakeDetector(),
+                    image_bytes_fetcher=lambda did: str(did).encode(),
+                )
+                self.assertEqual(stats["scanned_now"], 5)
+                self.assertEqual(stats["people_count"], 2)
+                self.assertEqual(stats["tagged_photos"], 5)
+
+                vault = build_vault_payload(db, "https://eapi.pcloud.com", "PUB_FACES")
+                self.assertEqual(len(vault["faces"]["people"]), 2)
+                self.assertEqual(len(vault["faces"]["photo_people"]["9003"]), 2)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

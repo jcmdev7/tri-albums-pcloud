@@ -169,6 +169,84 @@
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px;
   }
   .muted { color: var(--muted); }
+
+  /* Personnes & Visages IA */
+  .people-bar {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 12px; margin-bottom: 12px;
+  }
+  .people-bar-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .people-strip {
+    display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; align-items: center;
+  }
+  .person-pill {
+    display: flex; align-items: center; gap: 7px; flex-shrink: 0;
+    background: var(--card); border: 1px solid var(--border); border-radius: 999px;
+    padding: 4px 11px 4px 5px; cursor: pointer; color: var(--fg); font-size: 12px;
+    transition: border-color .15s, background .15s;
+  }
+  .person-pill:hover { border-color: var(--accent); }
+  .person-pill.active { background: #0f2942; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .person-avatar {
+    width: 28px; height: 28px; border-radius: 50%; object-fit: cover; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 11px; color: #fff; background: #334155;
+  }
+  .person-count { color: var(--muted); font-size: 11px; }
+  .card-people {
+    position: absolute; left: 8px; bottom: 52px; display: flex; gap: 4px; flex-wrap: wrap; max-width: calc(100% - 16px);
+  }
+  .card-person-tag {
+    background: rgba(11, 17, 32, 0.84); border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #e0f2fe; font-size: 10px; padding: 1px 6px; border-radius: 999px;
+    backdrop-filter: blur(4px);
+  }
+  .lb-faces-row {
+    width: 100%; border-top: 1px solid var(--border); padding-top: 8px; margin-top: 4px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  }
+  .face-tag {
+    display: inline-flex; align-items: center; gap: 5px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 999px;
+    padding: 3px 8px 3px 4px; font-size: 12px;
+  }
+  .face-tag button {
+    background: transparent; border: none; color: var(--muted); cursor: pointer;
+    font-size: 12px; padding: 0 2px; line-height: 1;
+  }
+  .face-tag button:hover { color: var(--fg); }
+  .face-tag button.rm:hover { color: var(--danger); }
+  .lb-faces-row select {
+    padding: 5px 8px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); font-size: 12px;
+  }
+
+  /* Modale gestion personnes */
+  .modal-bg {
+    position: fixed; inset: 0; z-index: 2500; background: rgba(2, 6, 23, 0.85);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal-box {
+    width: 100%; max-width: 680px; max-height: 85vh; overflow-y: auto;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+  }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .manage-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 0; border-bottom: 1px solid var(--border);
+  }
+  .manage-row input[type="text"] {
+    flex: 1; min-width: 130px; padding: 6px 9px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--fg); font-size: 13px;
+  }
+  .manage-row select {
+    padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); font-size: 12px;
+  }
 </style>
 </head>
 <body>
@@ -226,6 +304,21 @@
   <!-- Vue 2 : Galerie & Préparation Album Photo -->
   <section id="view-gallery" class="view">
     <div id="gallery-content" style="display:none;">
+      <div class="people-bar" id="people-bar">
+        <div class="people-bar-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13px;">👤 Personnes &amp; Visages IA</strong>
+            <span class="muted" id="people-hint" style="font-size:12px;">Cliquez sur un visage pour filtrer · Ouvrez une photo pour corriger ou ajouter</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn-ghost" id="btn-clear-people" style="display:none;padding:4px 9px;font-size:12px;">✕ Tout afficher</button>
+            <button class="btn-ghost" id="btn-add-person" style="padding:4px 9px;font-size:12px;">+ Ajouter une personne</button>
+            <button class="btn-ghost" id="btn-manage-people" style="padding:4px 9px;font-size:12px;">⚙️ Gérer / Fusionner</button>
+          </div>
+        </div>
+        <div class="people-strip" id="people-strip"></div>
+      </div>
+
       <div class="toolbar">
         <select id="gal-country"><option value="">Tous les pays</option></select>
         <select id="gal-place"><option value="">Toutes les villes / étapes</option></select>
@@ -306,6 +399,29 @@
     <div style="display:flex;gap:8px;align-items:center;">
       <button class="btn-ghost" id="lb-fav">☆ Favori album</button>
     </div>
+    <div class="lb-faces-row" id="lb-faces-row"></div>
+  </div>
+</div>
+
+<!-- Modale de gestion des personnes (renommer, fusionner, supprimer, exporter/importer) -->
+<div class="modal-bg" id="people-modal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 style="margin:0;font-size:16px;">👤 Gérer les personnes &amp; corrections visages</h3>
+      <button class="btn-ghost" id="people-modal-close" style="padding:5px 10px;">✕ Fermer</button>
+    </div>
+    <p class="muted" style="font-size:12px;margin:0 0 12px;">
+      Renommez les visages détectés par l’IA, fusionnez deux groupes si c’est la même personne, ou supprimez un faux positif.
+      Vos modifications sont enregistrées sur cet appareil et exportables en JSON.
+    </p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      <button class="btn" id="btn-modal-new-person" style="font-size:12px;padding:6px 11px;">+ Nouvelle personne</button>
+      <button class="btn-ghost" id="btn-export-people" style="font-size:12px;padding:6px 11px;">⬇ Exporter sauvegardes (.json)</button>
+      <label class="btn-ghost" style="font-size:12px;padding:6px 11px;cursor:pointer;">
+        ⬆ Importer (.json) <input type="file" id="inp-import-people" accept="application/json" style="display:none;">
+      </label>
+    </div>
+    <div id="people-manage-list"></div>
   </div>
 </div>
 
@@ -316,6 +432,9 @@
 const GITHUB_RAW_BASE = "https://raw.githubusercontent.com/jcmdev7/tri-albums-pcloud/main/docs";
 const STORAGE_PWD_KEY = "tri_voyage_pwd_v3";
 const STORAGE_FAV_KEY = "tri_voyage_favs_v3";
+const STORAGE_FACES_KEY = "tri_voyage_faces_overrides_v1";
+
+const AVATAR_COLORS = ["#0284c7", "#d97706", "#16a34a", "#9333ea", "#e11d48", "#0d9488", "#4f46e5", "#c2410c"];
 
 const PHASES = {
   init: "Prêt à démarrer (V3 propre)",
@@ -361,6 +480,337 @@ let filteredPhotos = [];    // Liste filtrée courante dans la galerie
 let shownCount = 0;
 let lbIndex = -1;
 let favSet = new Set(JSON.parse(localStorage.getItem(STORAGE_FAV_KEY) || "[]"));
+let selectedPeople = new Set();
+let faceOverrides = loadFaceOverrides();
+
+function loadFaceOverrides() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_FACES_KEY) || "{}");
+    return {
+      renames: raw.renames || {},
+      merges: raw.merges || {},
+      deleted: Array.isArray(raw.deleted) ? raw.deleted : [],
+      customPeople: Array.isArray(raw.customPeople) ? raw.customPeople : [],
+      photoAdds: raw.photoAdds || {},
+      photoRemoves: raw.photoRemoves || {}
+    };
+  } catch (_) {
+    return { renames: {}, merges: {}, deleted: [], customPeople: [], photoAdds: {}, photoRemoves: {} };
+  }
+}
+
+function saveFaceOverrides() {
+  localStorage.setItem(STORAGE_FACES_KEY, JSON.stringify(faceOverrides));
+}
+
+function resolvePersonId(pid) {
+  let cur = pid;
+  const seen = new Set();
+  while (faceOverrides.merges[cur] && !seen.has(cur)) {
+    seen.add(cur);
+    cur = faceOverrides.merges[cur];
+  }
+  return cur;
+}
+
+function getAllActivePeople() {
+  const deletedSet = new Set(faceOverrides.deleted || []);
+  const byId = new Map();
+
+  // 1. Personnes détectées par l'IA dans vaultData.faces
+  const aiPeople = (vaultData && vaultData.faces && vaultData.faces.people) ? vaultData.faces.people : [];
+  for (const p of aiPeople) {
+    const rid = resolvePersonId(p.id);
+    if (deletedSet.has(rid)) continue;
+    if (!byId.has(rid)) {
+      byId.set(rid, {
+        id: rid,
+        name: faceOverrides.renames[rid] || p.name || rid,
+        avatar: p.avatar || "",
+        color: AVATAR_COLORS[byId.size % AVATAR_COLORS.length],
+        isCustom: false,
+        count: 0
+      });
+    } else if (!byId.get(rid).avatar && p.avatar) {
+      byId.get(rid).avatar = p.avatar;
+    }
+  }
+
+  // 2. Personnes ajoutées manuellement
+  for (const cp of (faceOverrides.customPeople || [])) {
+    const rid = resolvePersonId(cp.id);
+    if (deletedSet.has(rid)) continue;
+    if (!byId.has(rid)) {
+      byId.set(rid, {
+        id: rid,
+        name: faceOverrides.renames[rid] || cp.name || "Sans nom",
+        avatar: cp.avatar || "",
+        color: cp.color || AVATAR_COLORS[byId.size % AVATAR_COLORS.length],
+        isCustom: true,
+        count: 0
+      });
+    }
+  }
+
+  // 3. Compter le nombre exact de photos par personne après corrections/fusions
+  for (const ph of allPhotos) {
+    const pids = getPhotoPeopleIds(ph.id);
+    for (const pid of pids) {
+      if (byId.has(pid)) byId.get(pid).count++;
+    }
+  }
+
+  return [...byId.values()].sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name, "fr"));
+}
+
+function getPhotoPeopleIds(photoId) {
+  const key = String(photoId);
+  const deletedSet = new Set(faceOverrides.deleted || []);
+  const removed = new Set((faceOverrides.photoRemoves[key] || []).map(resolvePersonId));
+  const rawAi = (vaultData && vaultData.faces && vaultData.faces.photo_people && vaultData.faces.photo_people[key]) || [];
+  const added = faceOverrides.photoAdds[key] || [];
+  const out = new Set();
+  for (const pid of rawAi) {
+    const rid = resolvePersonId(pid);
+    if (!deletedSet.has(rid) && !removed.has(rid)) out.add(rid);
+  }
+  for (const pid of added) {
+    const rid = resolvePersonId(pid);
+    if (!deletedSet.has(rid)) out.add(rid);
+  }
+  return [...out];
+}
+
+function personInitials(name) {
+  return (name || "?").trim().split(/\s+/).slice(0, 2).map(w => w[0].toUpperCase()).join("") || "?";
+}
+
+function renderAvatarHtml(person, size = 28) {
+  if (person.avatar) {
+    return `<img class="person-avatar" style="width:${size}px;height:${size}px;" src="${person.avatar}" alt="">`;
+  }
+  return `<span class="person-avatar" style="width:${size}px;height:${size}px;background:${person.color || "#334155"};">${esc(personInitials(person.name))}</span>`;
+}
+
+function createPersonPrompt(autoAttachPhotoId = null) {
+  const name = prompt("Nom de la personne à ajouter (ex. Célian, Papa, Maman…) :");
+  if (!name || !name.trim()) return null;
+  const clean = name.trim();
+  const id = "c_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+  const color = AVATAR_COLORS[faceOverrides.customPeople.length % AVATAR_COLORS.length];
+  faceOverrides.customPeople.push({ id, name: clean, color });
+  if (autoAttachPhotoId != null) {
+    addPersonToPhoto(autoAttachPhotoId, id, false);
+  }
+  saveFaceOverrides();
+  renderPeopleBar();
+  if (autoAttachPhotoId != null && lbIndex >= 0) renderLightboxFaces(filteredPhotos[lbIndex]);
+  applyGalleryFilters();
+  return id;
+}
+
+function addPersonToPhoto(photoId, personId, refresh = true) {
+  const key = String(photoId);
+  const rid = resolvePersonId(personId);
+  const rem = faceOverrides.photoRemoves[key] || [];
+  faceOverrides.photoRemoves[key] = rem.filter(x => resolvePersonId(x) !== rid);
+  const adds = faceOverrides.photoAdds[key] || [];
+  if (!adds.map(resolvePersonId).includes(rid)) {
+    adds.push(rid);
+    faceOverrides.photoAdds[key] = adds;
+  }
+  saveFaceOverrides();
+  if (refresh) {
+    renderPeopleBar();
+    if (lbIndex >= 0) renderLightboxFaces(filteredPhotos[lbIndex]);
+    applyGalleryFilters();
+  }
+}
+
+function removePersonFromPhoto(photoId, personId) {
+  const key = String(photoId);
+  const rid = resolvePersonId(personId);
+  const adds = faceOverrides.photoAdds[key] || [];
+  faceOverrides.photoAdds[key] = adds.filter(x => resolvePersonId(x) !== rid);
+  const rem = faceOverrides.photoRemoves[key] || [];
+  if (!rem.includes(rid)) {
+    rem.push(rid);
+    faceOverrides.photoRemoves[key] = rem;
+  }
+  saveFaceOverrides();
+  renderPeopleBar();
+  if (lbIndex >= 0) renderLightboxFaces(filteredPhotos[lbIndex]);
+  applyGalleryFilters();
+}
+
+function reassignPersonOnPhoto(photoId, oldPersonId) {
+  const people = getAllActivePeople().filter(p => p.id !== oldPersonId);
+  const choices = people.map((p, i) => `${i + 1}. ${p.name}`).join("\n");
+  const ans = prompt(
+    `Remplacer cette identification par :\n${choices || "(aucune autre personne)"}\n\nEntrez le numéro ou tapez un NOUVEAU prénom :`
+  );
+  if (!ans || !ans.trim()) return;
+  const trimmed = ans.trim();
+  let targetId = null;
+  const num = parseInt(trimmed, 10);
+  if (!isNaN(num) && String(num) === trimmed && num >= 1 && num <= people.length) {
+    targetId = people[num - 1].id;
+  } else {
+    const existing = people.find(p => p.name.toLowerCase() === trimmed.toLowerCase());
+    if (existing) {
+      targetId = existing.id;
+    } else {
+      targetId = "c_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+      faceOverrides.customPeople.push({
+        id: targetId,
+        name: trimmed,
+        color: AVATAR_COLORS[faceOverrides.customPeople.length % AVATAR_COLORS.length]
+      });
+    }
+  }
+  removePersonFromPhoto(photoId, oldPersonId);
+  addPersonToPhoto(photoId, targetId, true);
+}
+
+function renderPeopleBar() {
+  const strip = document.getElementById("people-strip");
+  const clearBtn = document.getElementById("btn-clear-people");
+  if (!strip) return;
+  const people = getAllActivePeople();
+  clearBtn.style.display = selectedPeople.size > 0 ? "inline-block" : "none";
+
+  if (!people.length) {
+    strip.innerHTML = `<span class="muted" style="font-size:12px;">Aucun visage indexé pour le moment — lancez le workflow GitHub <b>indexer-visages-ia</b> ou cliquez sur <b>+ Ajouter une personne</b> pour taguer manuellement.</span>`;
+    return;
+  }
+  strip.innerHTML = people.map(p => `
+    <button class="person-pill ${selectedPeople.has(p.id) ? "active" : ""}" data-pid="${esc(p.id)}" title="Filtrer par ${esc(p.name)}">
+      ${renderAvatarHtml(p, 26)}
+      <span>${esc(p.name)}</span>
+      <span class="person-count">(${p.count})</span>
+    </button>
+  `).join("");
+
+  strip.querySelectorAll(".person-pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const pid = btn.dataset.pid;
+      if (selectedPeople.has(pid)) selectedPeople.delete(pid);
+      else selectedPeople.add(pid);
+      renderPeopleBar();
+      applyGalleryFilters();
+    });
+  });
+}
+
+function openPeopleModal() {
+  const modal = document.getElementById("people-modal");
+  const list = document.getElementById("people-manage-list");
+  const people = getAllActivePeople();
+  if (!people.length) {
+    list.innerHTML = `<p class="muted">Aucune personne pour l’instant. Cliquez sur « + Nouvelle personne » ci-dessus.</p>`;
+  } else {
+    list.innerHTML = people.map(p => {
+      const others = people.filter(o => o.id !== p.id);
+      const mergeOpts = others.map(o => `<option value="${esc(o.id)}">Fusionner dans ${esc(o.name)}</option>`).join("");
+      return `
+        <div class="manage-row" data-pid="${esc(p.id)}">
+          ${renderAvatarHtml(p, 32)}
+          <input type="text" class="inp-rename" value="${esc(p.name)}" aria-label="Nom">
+          <span class="muted" style="font-size:12px;min-width:65px;">${p.count} photo(s)</span>
+          <button class="btn-ghost btn-save-name" style="padding:5px 9px;font-size:12px;">Renommer</button>
+          ${others.length ? `<select class="sel-merge"><option value="">Fusionner…</option>${mergeOpts}</select>` : ""}
+          <button class="btn-ghost btn-del-person" style="padding:5px 9px;font-size:12px;color:var(--danger);" title="Supprimer ce visage">✕</button>
+        </div>
+      `;
+    }).join("");
+
+    list.querySelectorAll(".manage-row").forEach(row => {
+      const pid = row.dataset.pid;
+      row.querySelector(".btn-save-name").addEventListener("click", () => {
+        const val = row.querySelector(".inp-rename").value.trim();
+        if (!val) return;
+        faceOverrides.renames[pid] = val;
+        saveFaceOverrides();
+        renderPeopleBar();
+        applyGalleryFilters();
+        openPeopleModal();
+      });
+      const selMerge = row.querySelector(".sel-merge");
+      if (selMerge) {
+        selMerge.addEventListener("change", () => {
+          const target = selMerge.value;
+          if (!target) return;
+          if (!confirm("Fusionner toutes les photos de cette personne dans la personne choisie ?")) {
+            selMerge.value = "";
+            return;
+          }
+          faceOverrides.merges[pid] = target;
+          selectedPeople.delete(pid);
+          saveFaceOverrides();
+          renderPeopleBar();
+          applyGalleryFilters();
+          openPeopleModal();
+        });
+      }
+      row.querySelector(".btn-del-person").addEventListener("click", () => {
+        if (!confirm("Masquer / supprimer cette personne du filtre ?")) return;
+        if (!faceOverrides.deleted.includes(pid)) faceOverrides.deleted.push(pid);
+        selectedPeople.delete(pid);
+        saveFaceOverrides();
+        renderPeopleBar();
+        applyGalleryFilters();
+        openPeopleModal();
+      });
+    });
+  }
+  modal.classList.add("open");
+}
+
+function renderLightboxFaces(photo) {
+  const box = document.getElementById("lb-faces-row");
+  if (!box || !photo) return;
+  const people = getAllActivePeople();
+  const byId = new Map(people.map(p => [p.id, p]));
+  const presentIds = getPhotoPeopleIds(photo.id);
+  const available = people.filter(p => !presentIds.includes(p.id));
+
+  const tagsHtml = presentIds.length
+    ? presentIds.map(pid => {
+        const p = byId.get(pid) || { id: pid, name: pid, avatar: "", color: "#334155" };
+        return `
+          <span class="face-tag">
+            ${renderAvatarHtml(p, 20)}
+            <span>${esc(p.name)}</span>
+            <button class="edit" data-pid="${esc(pid)}" title="Corriger : ce n'est pas ${esc(p.name)}">✎</button>
+            <button class="rm" data-pid="${esc(pid)}" title="Retirer de cette photo">✕</button>
+          </span>
+        `;
+      }).join("")
+    : `<span class="muted" style="font-size:12px;">Aucune personne identifiée sur cette photo</span>`;
+
+  const opts = available.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  box.innerHTML = `
+    <span class="muted" style="font-size:12px;margin-right:4px;">👤 Visages :</span>
+    ${tagsHtml}
+    <select id="lb-add-person-sel">
+      <option value="">+ Ajouter une personne…</option>
+      ${opts}
+    </select>
+    <button class="btn-ghost" id="lb-new-person-btn" style="padding:4px 8px;font-size:12px;">+ Nouvelle</button>
+  `;
+
+  box.querySelectorAll("button.rm").forEach(b => {
+    b.addEventListener("click", () => removePersonFromPhoto(photo.id, b.dataset.pid));
+  });
+  box.querySelectorAll("button.edit").forEach(b => {
+    b.addEventListener("click", () => reassignPersonOnPhoto(photo.id, b.dataset.pid));
+  });
+  const sel = document.getElementById("lb-add-person-sel");
+  sel.addEventListener("change", () => {
+    if (sel.value) addPersonToPhoto(photo.id, sel.value, true);
+  });
+  document.getElementById("lb-new-person-btn").addEventListener("click", () => createPersonPrompt(photo.id));
+}
 
 let mapObj = null;
 let routeLayer = null;
@@ -549,6 +999,7 @@ function hydrateApp() {
 
   updateFavCounter();
   populateFilters();
+  renderPeopleBar();
   initMap();
   renderMap();
   applyGalleryFilters();
@@ -740,13 +1191,21 @@ function applyGalleryFilters() {
   const favOnly = document.getElementById("gal-fav-only").checked;
   const sort = document.getElementById("gal-sort").value;
 
+  const activePeopleMap = new Map(getAllActivePeople().map(p => [p.id, p]));
   filteredPhotos = allPhotos.filter(p => {
     if (c && p.country !== c) return false;
     if (pl && p.place !== pl) return false;
     if (yr && p.year !== yr) return false;
     if (favOnly && !favSet.has(p.id)) return false;
+    const pids = (selectedPeople.size > 0 || q) ? getPhotoPeopleIds(p.id) : null;
+    if (selectedPeople.size > 0) {
+      for (const reqPid of selectedPeople) {
+        if (!pids.includes(reqPid)) return false;
+      }
+    }
     if (q) {
-      const hay = `${p.country} ${p.place} ${p.date} ${p.name} ${p.dir}`.toLowerCase();
+      const pNames = (pids || []).map(id => (activePeopleMap.get(id) || {}).name || "").join(" ");
+      const hay = `${p.country} ${p.place} ${p.date} ${p.name} ${p.dir} ${pNames}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -767,14 +1226,20 @@ function renderMorePhotos() {
   const batch = filteredPhotos.slice(shownCount, shownCount + 80);
   const frag = document.createDocumentFragment();
 
+  const peopleMap = new Map(getAllActivePeople().map(p => [p.id, p]));
   batch.forEach((p, offset) => {
     const idx = shownCount + offset;
     const card = document.createElement("div");
     card.className = "photo-card";
     const isFav = favSet.has(p.id);
+    const pNames = getPhotoPeopleIds(p.id).map(pid => (peopleMap.get(pid) || {}).name).filter(Boolean).slice(0, 3);
+    const peopleTagsHtml = pNames.length
+      ? `<div class="card-people">${pNames.map(n => `<span class="card-person-tag">${esc(n)}</span>`).join("")}</div>`
+      : "";
     card.innerHTML = `
       <img class="photo-thumb" loading="lazy" src="${thumbUrl(p.id, "400x400", 1)}" alt="${esc(p.name)}">
       <button class="fav-btn ${isFav ? "on" : ""}" title="Ajouter aux favoris album">${isFav ? "★" : "☆"}</button>
+      ${peopleTagsHtml}
       <div class="photo-info">
         <div class="photo-place">${esc(p.country)} · ${esc(p.place)}</div>
         <div class="photo-date">${esc(p.date || "Date inconnue")} · ★${p.score}</div>
@@ -838,6 +1303,7 @@ function openLightbox(idx) {
   const favBtn = document.getElementById("lb-fav");
   const isFav = favSet.has(p.id);
   favBtn.textContent = isFav ? "★ Dans mes favoris" : "☆ Ajouter aux favoris";
+  renderLightboxFaces(p);
   document.getElementById("lightbox").classList.add("open");
 }
 
@@ -885,6 +1351,41 @@ document.getElementById("gal-fav-only").addEventListener("change", applyGalleryF
 document.getElementById("gal-search").addEventListener("input", applyGalleryFilters);
 document.getElementById("btn-more").addEventListener("click", renderMorePhotos);
 document.getElementById("btn-refresh-status").addEventListener("click", loadStatus);
+document.getElementById("btn-add-person").addEventListener("click", () => createPersonPrompt(null));
+document.getElementById("btn-modal-new-person").addEventListener("click", () => { createPersonPrompt(null); openPeopleModal(); });
+document.getElementById("btn-manage-people").addEventListener("click", openPeopleModal);
+document.getElementById("people-modal-close").addEventListener("click", () => document.getElementById("people-modal").classList.remove("open"));
+document.getElementById("btn-clear-people").addEventListener("click", () => { selectedPeople.clear(); renderPeopleBar(); applyGalleryFilters(); });
+document.getElementById("btn-export-people").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(faceOverrides, null, 2)], { type: "application/json;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "visages-personnes.json";
+  a.click();
+});
+document.getElementById("inp-import-people").addEventListener("change", async e => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    faceOverrides = {
+      renames: parsed.renames || {},
+      merges: parsed.merges || {},
+      deleted: Array.isArray(parsed.deleted) ? parsed.deleted : [],
+      customPeople: Array.isArray(parsed.customPeople) ? parsed.customPeople : [],
+      photoAdds: parsed.photoAdds || {},
+      photoRemoves: parsed.photoRemoves || {}
+    };
+    saveFaceOverrides();
+    renderPeopleBar();
+    applyGalleryFilters();
+    openPeopleModal();
+    alert("Sauvegarde des personnes importée avec succès !");
+  } catch (err) {
+    alert("Fichier JSON invalide.");
+  }
+  e.target.value = "";
+});
 
 // ---------------- Démarrage ----------------
 (async function boot() {

@@ -210,6 +210,20 @@ def build_vault_payload(db: StateDB, pcloud_host: str, publink_code: str) -> dic
             r["dest_name"] or r["target_name"] or r["name"],
         ])
 
+    faces_payload: dict[str, Any] = {"people": [], "photo_people": {}}
+    raw_faces = db.get_meta("faces_index_json")
+    if raw_faces:
+        try:
+            parsed_faces = json.loads(raw_faces)
+            if isinstance(parsed_faces, dict):
+                faces_payload = {
+                    "updated_at": parsed_faces.get("updated_at") or "",
+                    "people": parsed_faces.get("people") or [],
+                    "photo_people": parsed_faces.get("photo_people") or {},
+                }
+        except ValueError:
+            pass
+
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "pcloud_host": pcloud_host.rstrip("/"),
@@ -225,6 +239,8 @@ def build_vault_payload(db: StateDB, pcloud_host: str, publink_code: str) -> dic
         # Format d'une ligne photo :
         # [dest_fileid, taken, country_idx, place_idx, source_idx, lat, lon, score, album_rel_dir, dest_name]
         "photos": photos_compact,
+        # Index des visages IA (personnes + mapping dest_fileid -> [person_ids])
+        "faces": faces_payload,
     }
 
 

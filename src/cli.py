@@ -23,12 +23,13 @@ def _setup_logging(verbose: bool = False) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Robot de tri photos pCloud + Polarsteps (V3)")
-    parser.add_argument("command", choices=["run", "status", "build-books"], default="run", nargs="?")
+    parser.add_argument("command", choices=["run", "status", "build-books", "index-faces"], default="run", nargs="?")
     parser.add_argument("--config", default=os.environ.get("CONFIG_PATH", "config.yaml"))
     parser.add_argument("--docs-dir", default=os.environ.get("DOCS_DIR", "docs"))
     parser.add_argument("--dashboard-dir", default=os.environ.get("DASHBOARD_DIR", "dashboard"))
-    parser.add_argument("--country", default="", help="Filtrer sur un seul pays (build-books)")
+    parser.add_argument("--country", default="", help="Filtrer sur un seul pays (build-books / index-faces)")
     parser.add_argument("--photos-per-country", type=int, default=220, help="Nombre max de photos par pays (build-books)")
+    parser.add_argument("--max-photos", type=int, default=0, help="Nombre max de photos à scanner par run (index-faces, 0 = toutes)")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -70,6 +71,26 @@ def main(argv: list[str] | None = None) -> int:
                     f"✅ {item['country']} : {item['selected']}/{item['total_in_country']} photos Best-of "
                     f"| PDF {item['pdf_pages']} pages ({item['pdf_size_mb']} Mo)"
                 )
+        elif args.command == "index-faces":
+            from .face_indexer import index_faces_in_db
+
+            db = bot.load_or_init_state()
+            publink_code = db.get_meta("pcloud_publink_code")
+            if not publink_code:
+                raise RuntimeError("Aucun lien public Albums_V2 disponible pour l'indexation des visages.")
+            stats = index_faces_in_db(
+                db=db,
+                pcloud_host=host,
+                publink_code=publink_code,
+                only_country=args.country.strip() or None,
+                max_photos=max(0, int(args.max_photos)),
+                on_checkpoint=lambda: bot.flush(force=True),
+            )
+            bot.flush(force=True)
+            print(
+                f"✅ Visages IA : +{stats['scanned_now']} photos analysées (total {stats['total_scanned']}) "
+                f"| {stats['people_count']} personne(s) identifiée(s) sur {stats['tagged_photos']} photo(s)"
+            )
     finally:
         bot.close()
     return 0
